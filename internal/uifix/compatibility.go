@@ -43,6 +43,15 @@ var supportedBuilds = []buildProfile{
 		},
 		Callers: []uint32{0xd72cc6, 0xd73224, 0xd73963, 0xdc80a4, 0xdc8a13, 0xdcadac, 0xfac564},
 	},
+	{
+		Name: "Engine DJ 5.4.0 / Qt 6.7.2 (Windows x64)",
+		Hashes: map[string]string{
+			"Engine DJ.exe":  "826a883515171bb3b3c241420b27a2c31f7e4d455c06a27dd9e087d6f8a88ce1",
+			"Qt6Core.dll":    "79520929d90d2839e19833456fcc6519b0de70f2c46acc39f907f4c383e8dda1",
+			"Qt6Network.dll": "363a0488583696933198d4b98794dd4d573e7fad111716d83db0273bcce70b3d",
+		},
+		Callers: []uint32{0xe440b5, 0xe4463f, 0xe44dd3, 0xe9bb54, 0xe9c4d9, 0xe9e96c, 0x108d8f4},
+	},
 }
 
 func selectBuild(hashes map[string]string) (*buildProfile, error) {

@@ -26,9 +26,12 @@ loads the same embedded proxy in an isolated process without starting that worke
 
 ## Compatibility
 
-Known EXE/Core/Network hash combinations use reviewed profiles (5.1.0 and
-5.3.0). Unknown combinations use PE import and x64 instruction-boundary scanning.
+Known EXE/Core/Network hash combinations use reviewed profiles (5.1.0,
+5.3.0 and 5.4.0). Unknown combinations use PE import and x64 instruction-boundary scanning.
 Displayed Engine DJ version strings do not select compatibility.
+
+Engine DJ 5.4.0.37ba517494 (Windows x64) ships Qt Core and Network 6.7.2.0.
+The standalone Qt ABI probe passed, and live monitoring confirmed increasing cache hits.
 
 Unknown builds also run an isolated Qt ABI probe before installation. A
 temporary copy of the embedded version.dll is removed after the probe process
