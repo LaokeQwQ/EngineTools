@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
-	"syscall"
-
-	"golang.org/x/sys/windows"
+	"unicode"
+	"unicode/utf8"
 )
 
 // HandleInfo describes a process holding a handle on the target volume.
@@ -15,6 +15,8 @@ type HandleInfo struct {
 	PID  uint32 `json:"pid"`
 	Name string `json:"name"`
 }
+
+var driveLetterPattern = regexp.MustCompile(`^[A-Za-z]:$`)
 
 // whitelistedExes are Engine DJ processes that should NOT be killed.
 var whitelistedExes = map[string]bool{
@@ -26,6 +28,41 @@ var whitelistedExes = map[string]bool{
 	"stem-processor.exe":   true,
 }
 
+// criticalSystemExes are Windows core/shell processes that must NEVER be terminated.
+var criticalSystemExes = map[string]bool{
+	"explorer.exe": true,
+	"svchost.exe":  true,
+	"csrss.exe":    true,
+	"lsass.exe":    true,
+	"wininit.exe":  true,
+	"winlogon.exe": true,
+	"smss.exe":     true,
+	"services.exe": true,
+	"dwm.exe":      true,
+	"system":       true,
+	"registry":     true,
+}
+
+// ValidateDriveLetter enforces a strict single Windows drive letter ("E:") and
+// returns the normalized uppercase form.
+func ValidateDriveLetter(driveLetter string) (string, error) {
+	trimmed := strings.TrimSpace(driveLetter)
+	if !driveLetterPattern.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid drive letter %q: expected single drive letter like E:", driveLetter)
+	}
+	return strings.ToUpper(trimmed), nil
+}
+
+// isProtectedProcessName reports whether an executable basename is either a
+// whitelisted Engine DJ process or a critical Windows system process.
+func isProtectedProcessName(exeName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(exeName))
+	if lower == "" || lower == "." || lower == ".." {
+		return true
+	}
+	return whitelistedExes[lower] || criticalSystemExes[lower]
+}
+
 // DriveHasEngineLibrary reports whether the given drive root contains an
 // "Engine Library" folder.
 func DriveHasEngineLibrary(driveRoot string) bool {
@@ -34,97 +71,64 @@ func DriveHasEngineLibrary(driveRoot string) bool {
 	return err == nil && info.IsDir()
 }
 
-// FindBlockingProcesses returns processes that have open handles on the given
-// drive, excluding whitelisted Engine DJ processes.
-func FindBlockingProcesses(driveLetter string) ([]HandleInfo, error) {
-	driveLetter = strings.TrimSuffix(strings.ToUpper(driveLetter), "\\")
-	if !strings.HasSuffix(driveLetter, ":") {
-		driveLetter += ":"
+// resolveDevicePathWithMap converts an NT device path such as
+// \Device\HarddiskVolume10\path to a DOS drive letter path using a prebuilt
+// drive->device map, requiring an exact path boundary to prevent volume prefix
+// collisions (e.g. HarddiskVolume1 vs HarddiskVolume10).
+func resolveDevicePathWithMap(devicePath string, dosMap map[string]string) string {
+	if devicePath == "" || len(dosMap) == 0 {
+		return ""
 	}
-	prefix := driveLetter + "\\"
+	bestDrive := ""
+	bestMatchLen := 0
 
-	pids, err := enumProcesses()
-	if err != nil {
-		return nil, err
-	}
-
-	seen := make(map[uint32]bool)
-	var results []HandleInfo
-
-	for _, pid := range pids {
-		if pid == 0 || seen[pid] {
+	for drive, deviceName := range dosMap {
+		dev := strings.TrimRight(deviceName, `\`)
+		if dev == "" {
 			continue
 		}
-
-		name, files := getProcessFiles(pid)
-		if name == "" {
+		matchLen, ok := foldPrefixByteLen(devicePath, dev)
+		if !ok {
 			continue
 		}
-
-		nameLower := strings.ToLower(name)
-		if whitelistedExes[nameLower] {
+		if matchLen != len(devicePath) && devicePath[matchLen] != '\\' {
 			continue
 		}
-
-		for _, f := range files {
-			if strings.HasPrefix(strings.ToUpper(f), strings.ToUpper(prefix)) {
-				seen[pid] = true
-				results = append(results, HandleInfo{PID: pid, Name: name})
-				break
-			}
+		if matchLen > bestMatchLen || (matchLen == bestMatchLen && drive < bestDrive) {
+			bestMatchLen = matchLen
+			bestDrive = drive
 		}
 	}
 
-	return results, nil
+	if bestDrive == "" {
+		return ""
+	}
+	return bestDrive + devicePath[bestMatchLen:]
 }
 
-// KillProcesses terminates the given PIDs (skipping whitelisted ones again for safety).
-func KillProcesses(pids []uint32) (killed int, errors []string) {
-	for _, pid := range pids {
-		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_INFORMATION, false, pid)
-		if err != nil {
-			errors = append(errors, fmt.Sprintf("PID %d: open failed: %v", pid, err))
-			continue
+// foldPrefixByteLen checks whether s begins with prefix using rune-by-rune
+// case-insensitive comparison and returns the exact byte length consumed in s,
+// avoiding panics when case folding changes UTF-8 byte length (e.g. 'ı' <-> 'I').
+func foldPrefixByteLen(s, prefix string) (int, bool) {
+	si, pi := 0, 0
+	for pi < len(prefix) {
+		if si >= len(s) {
+			return 0, false
 		}
-
-		// Double-check it's not whitelisted
-		var buf [windows.MAX_PATH]uint16
-		n := uint32(len(buf))
-		_ = windows.QueryFullProcessImageName(h, 0, &buf[0], &n)
-		exeName := strings.ToLower(filepath.Base(syscall.UTF16ToString(buf[:n])))
-		if whitelistedExes[exeName] {
-			windows.CloseHandle(h)
-			continue
+		sr, sw := utf8.DecodeRuneInString(s[si:])
+		pr, pw := utf8.DecodeRuneInString(prefix[pi:])
+		if !runesEqualFold(sr, pr) {
+			return 0, false
 		}
-
-		err = windows.TerminateProcess(h, 1)
-		windows.CloseHandle(h)
-		if err != nil {
-			errors = append(errors, fmt.Sprintf("PID %d (%s): terminate failed: %v", pid, exeName, err))
-		} else {
-			killed++
-		}
+		si += sw
+		pi += pw
 	}
-	return
+	return si, true
 }
 
-// FindRemovableDriveWithLibrary scans for removable drives (USB/SD) that contain
-// an Engine Library folder. Returns the first match, or empty string if none found.
-func FindRemovableDriveWithLibrary() string {
-	for c := 'A'; c <= 'Z'; c++ {
-		drive := string(c) + ":"
-		driveRoot := drive + "\\"
-
-		// Check if it's a removable drive (USB, SD card, etc.)
-		driveType := windows.GetDriveType(syscall.StringToUTF16Ptr(driveRoot))
-		if driveType != windows.DRIVE_REMOVABLE {
-			continue
-		}
-
-		// Check if it has Engine Library
-		if DriveHasEngineLibrary(driveRoot) {
-			return drive
-		}
+func runesEqualFold(a, b rune) bool {
+	if a == b {
+		return true
 	}
-	return ""
+	return unicode.ToUpper(a) == unicode.ToUpper(b) || unicode.ToLower(a) == unicode.ToLower(b)
 }

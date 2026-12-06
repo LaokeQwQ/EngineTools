@@ -100,9 +100,10 @@ SectionEnd
 Section "uninstall"
     !insertmacro wails.setShellContext
 
-    RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
-
-    RMDir /r $INSTDIR
+    ; Remove only installer-owned program files and WebView2 runtime cache.
+    ; User data in $INSTDIR (Backup\, setting.json, Log\) is intentionally preserved.
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    RMDir /r "$INSTDIR\WebView"
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
@@ -111,4 +112,7 @@ Section "uninstall"
     !insertmacro wails.unassociateCustomProtocols
 
     !insertmacro wails.deleteUninstaller
+
+    ; Remove $INSTDIR only if empty so user backups, settings, and logs remain intact.
+    RMDir "$INSTDIR"
 SectionEnd

@@ -17,6 +17,12 @@ const (
 	LevelInfo    LogLevel = "I"
 	LevelWarning LogLevel = "W"
 	LevelError   LogLevel = "E"
+
+	maxRecentEntries     = 50
+	maxNormalizedRunes   = 200
+	maxLogFilesToAnalyze = 5
+	scannerInitBufBytes  = 64 * 1024
+	scannerMaxTokenBytes = 4 * 1024 * 1024
 )
 
 type LogEntry struct {
@@ -44,17 +50,41 @@ type MessageCount struct {
 	Count   int    `json:"count"`
 }
 
-var logPattern = regexp.MustCompile(`^\[([IWE ])\] (.+?)\s+\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\] \[([^\]]*)\] \[([^\]]*)\]$`)
+var (
+	logPattern = regexp.MustCompile(`^\[([IWE ])\] (.+?)\s+\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\] \[([^\]]*)\] \[([^\]]*)\]$`)
+	reHexAddr  = regexp.MustCompile(`0x[0-9a-fA-F]+`)
+	reHexID    = regexp.MustCompile(`'[0-9a-f]{16}'`)
+	reDate     = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
+	reTime     = regexp.MustCompile(`\d{2}:\d{2}:\d{2}`)
+)
 
+// GetLogsDir returns the Engine DJ logs directory under LOCALAPPDATA, or an
+// empty string when LOCALAPPDATA is unset.
 func GetLogsDir() string {
-	return filepath.Join(os.Getenv("LOCALAPPDATA"), "AIR Music Technology", "EnginePrime", "Logs")
+	local := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if local == "" {
+		return ""
+	}
+	return filepath.Join(local, "AIR Music Technology", "EnginePrime", "Logs")
 }
 
 func AnalyzeLogs() (*LogStats, error) {
 	logsDir := GetLogsDir()
+	if logsDir == "" {
+		return nil, fmt.Errorf("LOCALAPPDATA environment variable is not set")
+	}
+	return AnalyzeLogsDir(logsDir)
+}
 
+// AnalyzeLogsDir analyzes the most recent Engine DJ .txt log files inside logsDir.
+func AnalyzeLogsDir(logsDir string) (*LogStats, error) {
+	if strings.TrimSpace(logsDir) == "" {
+		return nil, fmt.Errorf("logs directory path is empty")
+	}
 	if _, err := os.Stat(logsDir); os.IsNotExist(err) {
 		return nil, fmt.Errorf("logs directory not found: %s", logsDir)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to stat logs directory: %w", err)
 	}
 
 	entries, err := os.ReadDir(logsDir)
@@ -64,7 +94,7 @@ func AnalyzeLogs() (*LogStats, error) {
 
 	var logFiles []string
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".txt") {
+		if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".txt") {
 			logFiles = append(logFiles, filepath.Join(logsDir, entry.Name()))
 		}
 	}
@@ -77,7 +107,7 @@ func AnalyzeLogs() (*LogStats, error) {
 		path    string
 		modTime time.Time
 	}
-	var filesWithTime []fileWithTime
+	filesWithTime := make([]fileWithTime, 0, len(logFiles))
 	for _, lf := range logFiles {
 		info, err := os.Stat(lf)
 		if err != nil {
@@ -85,7 +115,14 @@ func AnalyzeLogs() (*LogStats, error) {
 		}
 		filesWithTime = append(filesWithTime, fileWithTime{lf, info.ModTime()})
 	}
+	if len(filesWithTime) == 0 {
+		return nil, fmt.Errorf("no readable log files found")
+	}
+
 	sort.Slice(filesWithTime, func(i, j int) bool {
+		if filesWithTime[i].modTime.Equal(filesWithTime[j].modTime) {
+			return filesWithTime[i].path > filesWithTime[j].path
+		}
 		return filesWithTime[i].modTime.After(filesWithTime[j].modTime)
 	})
 	logFiles = make([]string, len(filesWithTime))
@@ -94,68 +131,112 @@ func AnalyzeLogs() (*LogStats, error) {
 	}
 
 	stats := &LogStats{
+		TotalFiles:    len(logFiles),
+		LatestLog:     filepath.Base(logFiles[0]),
 		TopWarnings:   []MessageCount{},
 		TopErrors:     []MessageCount{},
 		RecentEntries: []LogEntry{},
 	}
 
-	stats.TotalFiles = len(logFiles)
-	if len(logFiles) > 0 {
-		stats.LatestLog = filepath.Base(logFiles[0])
-	}
-
 	warningCounts := make(map[string]int)
 	errorCounts := make(map[string]int)
+	recentRing := newRecentEntryRing(maxRecentEntries)
 
-	maxFilesToAnalyze := 5
-	if len(logFiles) < maxFilesToAnalyze {
-		maxFilesToAnalyze = len(logFiles)
+	limit := maxLogFilesToAnalyze
+	if len(logFiles) < limit {
+		limit = len(logFiles)
 	}
 
-	for i := 0; i < maxFilesToAnalyze; i++ {
-		file, err := os.Open(logFiles[i])
-		if err != nil {
-			continue
+	for i := 0; i < limit; i++ {
+		if err := analyzeLogFile(logFiles[i], i == 0, stats, warningCounts, errorCounts, recentRing); err != nil {
+			return nil, fmt.Errorf("failed to scan log file %s: %w", filepath.Base(logFiles[i]), err)
 		}
-
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 512*1024), 512*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			stats.TotalLines++
-
-			entry := parseLine(line)
-			if entry == nil {
-				continue
-			}
-
-			switch entry.Level {
-			case LevelInfo:
-				stats.InfoCount++
-			case LevelWarning:
-				stats.WarningCount++
-				msg := normalizeMessage(entry.Message)
-				warningCounts[msg]++
-			case LevelError:
-				stats.ErrorCount++
-				msg := normalizeMessage(entry.Message)
-				errorCounts[msg]++
-			}
-
-			if i == 0 && len(stats.RecentEntries) < 50 {
-				if entry.Level == LevelWarning || entry.Level == LevelError {
-					stats.RecentEntries = append(stats.RecentEntries, *entry)
-				}
-			}
-		}
-
-		file.Close()
 	}
 
+	stats.RecentEntries = recentRing.entries()
 	stats.TopWarnings = topMessages(warningCounts, 10)
 	stats.TopErrors = topMessages(errorCounts, 10)
 
 	return stats, nil
+}
+
+type recentEntryRing struct {
+	buf   []LogEntry
+	next  int
+	count int
+}
+
+func newRecentEntryRing(capacity int) *recentEntryRing {
+	return &recentEntryRing{buf: make([]LogEntry, capacity)}
+}
+
+func (r *recentEntryRing) push(e LogEntry) {
+	if len(r.buf) == 0 {
+		return
+	}
+	r.buf[r.next] = e
+	r.next = (r.next + 1) % len(r.buf)
+	if r.count < len(r.buf) {
+		r.count++
+	}
+}
+
+func (r *recentEntryRing) entries() []LogEntry {
+	out := make([]LogEntry, 0, r.count)
+	if r.count == 0 {
+		return out
+	}
+	start := 0
+	if r.count == len(r.buf) {
+		start = r.next
+	}
+	for i := 0; i < r.count; i++ {
+		out = append(out, r.buf[(start+i)%len(r.buf)])
+	}
+	return out
+}
+
+func analyzeLogFile(
+	path string,
+	collectRecent bool,
+	stats *LogStats,
+	warningCounts map[string]int,
+	errorCounts map[string]int,
+	recentRing *recentEntryRing,
+) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, scannerInitBufBytes), scannerMaxTokenBytes)
+	for scanner.Scan() {
+		line := scanner.Text()
+		stats.TotalLines++
+
+		entry := parseLine(line)
+		if entry == nil {
+			continue
+		}
+
+		switch entry.Level {
+		case LevelInfo:
+			stats.InfoCount++
+		case LevelWarning:
+			stats.WarningCount++
+			warningCounts[normalizeMessage(entry.Message)]++
+		case LevelError:
+			stats.ErrorCount++
+			errorCounts[normalizeMessage(entry.Message)]++
+		}
+
+		if collectRecent && (entry.Level == LevelWarning || entry.Level == LevelError) {
+			recentRing.push(*entry)
+		}
+	}
+	return scanner.Err()
 }
 
 func parseLine(line string) *LogEntry {
@@ -181,20 +262,21 @@ func parseLine(line string) *LogEntry {
 func normalizeMessage(msg string) string {
 	msg = strings.TrimSpace(msg)
 
-	msg = regexp.MustCompile(`0x[0-9a-fA-F]+`).ReplaceAllString(msg, "0x...")
-	msg = regexp.MustCompile(`'[0-9a-f]{16}'`).ReplaceAllString(msg, "'...'")
-	msg = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`).ReplaceAllString(msg, "YYYY-MM-DD")
-	msg = regexp.MustCompile(`\d{2}:\d{2}:\d{2}`).ReplaceAllString(msg, "HH:MM:SS")
+	msg = reHexAddr.ReplaceAllString(msg, "0x...")
+	msg = reHexID.ReplaceAllString(msg, "'...'")
+	msg = reDate.ReplaceAllString(msg, "YYYY-MM-DD")
+	msg = reTime.ReplaceAllString(msg, "HH:MM:SS")
 
-	if len(msg) > 200 {
-		msg = msg[:200] + "..."
+	runes := []rune(msg)
+	if len(runes) > maxNormalizedRunes {
+		msg = string(runes[:maxNormalizedRunes]) + "..."
 	}
 
 	return msg
 }
 
 func topMessages(counts map[string]int, limit int) []MessageCount {
-	var messages []MessageCount
+	messages := make([]MessageCount, 0, len(counts))
 	for msg, count := range counts {
 		messages = append(messages, MessageCount{
 			Message: msg,
@@ -203,6 +285,9 @@ func topMessages(counts map[string]int, limit int) []MessageCount {
 	}
 
 	sort.Slice(messages, func(i, j int) bool {
+		if messages[i].Count == messages[j].Count {
+			return messages[i].Message < messages[j].Message
+		}
 		return messages[i].Count > messages[j].Count
 	})
 
