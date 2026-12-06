@@ -18,7 +18,7 @@ export const UI_TEXT = {
         settings: '设置', settingsDesc: '调整外观、语言与窗口行为。',
         cacheEnabled: '缓存已启用', compatibility: '字符编码修复', appearance: '界面外观', appearanceDesc: '选择界面样式，立即生效。',
         orange: '橙色', dark: '深色', light: '浅色', square: '关闭圆角', squareDesc: '将界面控件切换为直角。',
-        minimise: '最小化', maximise: '最大化', restoreWindow: '还原窗口', closeWindow: '关闭', session: '设置自动保存，下次启动继续生效', console: '运行日志', expand: '展开日志', collapse: '收起日志', emptyLog: '暂时没有运行日志',
+        minimise: '最小化', maximise: '最大化', restoreWindow: '还原窗口', closeWindow: '关闭', session: '设置自动保存，下次启动继续生效', console: '运行日志', expand: '展开日志', collapse: '收起日志', emptyLog: '暂时没有运行日志', loadMore: '加载更多',
     },
     en: {
         workspace: 'Workspace', maintenance: 'Maintenance', preferences: 'Preferences',
@@ -30,7 +30,7 @@ export const UI_TEXT = {
         settings: 'Settings', settingsDesc: 'Adjust appearance, language, and window behavior.',
         cacheEnabled: 'Cache enabled', compatibility: 'Compatibility & encoding', appearance: 'Appearance', appearanceDesc: 'Choose a style. Changes apply immediately.',
         orange: 'Orange', dark: 'Dark', light: 'Light', square: 'Square corners', squareDesc: 'Use straight corners for interface controls.',
-        minimise: 'Minimise', maximise: 'Maximise', restoreWindow: 'Restore window', closeWindow: 'Close', session: 'Settings are saved automatically and restored on startup', console: 'Activity log', expand: 'Expand log', collapse: 'Collapse log', emptyLog: 'No activity yet',
+        minimise: 'Minimise', maximise: 'Maximise', restoreWindow: 'Restore window', closeWindow: 'Close', session: 'Settings are saved automatically and restored on startup', console: 'Activity log', expand: 'Expand log', collapse: 'Collapse log', emptyLog: 'No activity yet', loadMore: 'Load more',
     },
     ja: {
         workspace: 'ワークスペース', maintenance: 'メンテナンス', preferences: '環境設定',
@@ -42,7 +42,7 @@ export const UI_TEXT = {
         settings: '設定', settingsDesc: '外観、言語、ウィンドウ動作を変更します。',
         cacheEnabled: 'キャッシュ有効', compatibility: '互換性と文字コード', appearance: '外観', appearanceDesc: 'スタイルの変更はすぐに反映されます。',
         orange: 'オレンジ', dark: 'ダーク', light: 'ライト', square: '角丸を無効化', squareDesc: '操作部品の角を直角にします。',
-        minimise: '最小化', maximise: '最大化', restoreWindow: '元のサイズに戻す', closeWindow: '閉じる', session: '設定は自動保存され、次回の起動時に復元されます', console: '実行ログ', expand: 'ログを展開', collapse: 'ログを折りたたむ', emptyLog: 'ログはありません',
+        minimise: '最小化', maximise: '最大化', restoreWindow: '元のサイズに戻す', closeWindow: '閉じる', session: '設定は自動保存され、次回の起動時に復元されます', console: '実行ログ', expand: 'ログを展開', collapse: 'ログを折りたたむ', emptyLog: 'ログはありません', loadMore: 'さらに読み込む',
     },
     ko: {
         workspace: '작업 공간', maintenance: '유지 관리', preferences: '환경 설정',
@@ -54,6 +54,6 @@ export const UI_TEXT = {
         settings: '설정', settingsDesc: '외관, 언어 및 창 동작을 변경합니다.',
         cacheEnabled: '캐시 활성화됨', compatibility: '호환성 및 인코딩', appearance: '화면 스타일', appearanceDesc: '스타일 변경은 즉시 적용됩니다.',
         orange: '주황색', dark: '어둡게', light: '밝게', square: '둥근 모서리 끄기', squareDesc: '인터페이스 컨트롤의 모서리를 직각으로 바꿉니다.',
-        minimise: '최소화', maximise: '최대화', restoreWindow: '창 복원', closeWindow: '닫기', session: '설정은 자동 저장되며 다음 실행 시 복원됩니다', console: '실행 로그', expand: '로그 펼치기', collapse: '로그 접기', emptyLog: '아직 로그가 없습니다',
+        minimise: '최소화', maximise: '최대화', restoreWindow: '창 복원', closeWindow: '닫기', session: '설정은 자동 저장되며 다음 실행 시 복원됩니다', console: '실행 로그', expand: '로그 펼치기', collapse: '로그 접기', emptyLog: '아직 로그가 없습니다', loadMore: '더 불러오기',
     },
 }

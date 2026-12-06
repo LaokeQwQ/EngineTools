@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted, computed, watchEffect, watch } from 'vue'
 import {
     GetStatus,
+    Refresh,
     GetSettings,
     GetLogEntries,
     WriteFrontendLog,
@@ -40,11 +41,13 @@ import {
     ID3SetCover,
     ID3ClearCover,
     ID3ClearAll,
+    ID3HasAntiPiracyBackup,
+    ID3HasAntiPiracyBackupKey,
+    ID3HasAntiPiracyBackupPlaylist,
     ID3AntiPiracyV1,
     ID3AntiPiracyV2,
     ID3AntiPiracyRestore,
     ID3AntiPiracyV1Paths,
-    ID3AntiPiracyV2Paths,
     ID3AntiPiracyRestorePaths,
     ID3AntiPiracyV1Playlist,
     ID3AntiPiracyV2Playlist,
@@ -70,13 +73,65 @@ import {
     CompressCovers,
     LogExperimentalEnabled,
 } from '../wailsjs/go/main/App.js'
-import { EventsOn, WindowSetAlwaysOnTop, WindowMinimise, WindowToggleMaximise, WindowIsMaximised, Quit } from '../wailsjs/runtime/runtime.js'
+import {
+    EventsOn,
+    BrowserOpenURL,
+    OnFileDrop,
+    OnFileDropOff,
+    WindowSetAlwaysOnTop,
+    WindowMinimise,
+    WindowToggleMaximise,
+    WindowIsMaximised,
+    Quit,
+} from '../wailsjs/runtime/runtime.js'
 
 import { NAV_ITEMS, UI_TEXT } from './appearance.js'
 import appLogo from '../../build/appicon.png'
 
-const APP_VERSION = '1.9.0'
 const APP_VERSION_LABEL = '1.9.0 Preview'
+const LIST_PAGE_SIZE = 200
+const SUPPORTED_AUDIO_EXT_RE = /\.(mp3|flac|wav|aiff|aif|m4a|mp4|ogg)$/i
+
+let isUnmounted = false
+
+function errorMessage(err) {
+    if (!err) return ''
+    return typeof err === 'string' ? err : (err?.message ?? String(err))
+}
+
+function isCancelledError(err) {
+    return errorMessage(err).trim() === 'cancelled'
+}
+
+function fmtMsg(tpl, ...args) {
+    if (!tpl) return ''
+    let idx = 0
+    return String(tpl).replace(/%[ds]/g, () => (idx < args.length ? String(args[idx++]) : ''))
+}
+
+function isAllowedUpdateURL(raw) {
+    if (typeof raw !== 'string') return false
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.includes('\\') || trimmed.toLowerCase().includes('%5c')) return false
+    try {
+        const parsed = new URL(trimmed)
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false
+        const beforeQuery = trimmed.split(/[?#]/)[0]
+        if (beforeQuery.split('/').includes('..')) return false
+        const host = parsed.hostname.toLowerCase()
+        const path = parsed.pathname
+        if (host === 'github.com' && path.startsWith('/LaokeQwQ/EngineTools/')) return true
+        if (host === 'git.laoker.cc' && path.startsWith('/Laoke/EngineTools/')) return true
+        return false
+    } catch {
+        return false
+    }
+}
+
+function extractDriveLetter(path) {
+    const match = typeof path === 'string' ? path.match(/^([A-Za-z]:)/) : null
+    return match ? match[1].toUpperCase() : ''
+}
 
 const installPath = ref('')
 const engineVersion = ref('')
@@ -99,6 +154,27 @@ const languages = ref([])
 const currentLang = ref('zh')
 const alwaysOnTop = ref(false)
 
+let progressHideTimer = null
+function beginProgress() {
+    if (progressHideTimer) {
+        clearTimeout(progressHideTimer)
+        progressHideTimer = null
+    }
+    progress.value = 0
+    showProgress.value = true
+}
+function finishProgress(delayMs = 1000) {
+    if (progressHideTimer) {
+        clearTimeout(progressHideTimer)
+    }
+    progressHideTimer = setTimeout(() => {
+        progressHideTimer = null
+        if (!isUnmounted) {
+            showProgress.value = false
+        }
+    }, delayMs)
+}
+
 function toggleAlwaysOnTop() {
     const enabled = !alwaysOnTop.value
     WindowSetAlwaysOnTop(enabled)
@@ -112,12 +188,32 @@ const uiTheme = ref('orange')
 const squareCorners = ref(false)
 const consoleExpanded = ref(false)
 const windowMaximised = ref(false)
+
+let windowStateSeq = 0
+let resizeDebounceTimer = null
 async function syncWindowState() {
-    windowMaximised.value = await WindowIsMaximised()
+    const seq = ++windowStateSeq
+    try {
+        const maximised = await WindowIsMaximised()
+        if (seq === windowStateSeq && !isUnmounted) {
+            windowMaximised.value = !!maximised
+        }
+    } catch (_) {
+        // Ignore transient window state check failures.
+    }
+}
+function handleWindowResize() {
+    if (resizeDebounceTimer) clearTimeout(resizeDebounceTimer)
+    resizeDebounceTimer = setTimeout(() => {
+        resizeDebounceTimer = null
+        if (!isUnmounted) void syncWindowState()
+    }, 100)
 }
 function toggleWindowMaximise() {
     WindowToggleMaximise()
-    requestAnimationFrame(syncWindowState)
+    requestAnimationFrame(() => {
+        if (!isUnmounted) void syncWindowState()
+    })
 }
 
 const uiText = computed(() => UI_TEXT[currentLang.value] || UI_TEXT.en)
@@ -132,9 +228,10 @@ const currentPage = computed(() => navigation.value.find(item => item.id === act
 watchEffect(() => {
     document.documentElement.dataset.theme = uiTheme.value
     document.documentElement.dataset.corners = squareCorners.value ? 'square' : 'rounded'
+    document.documentElement.lang = currentLang.value || 'en'
 })
 
-
+// ---- Engine DJ background cache ----
 const engineCache = ref({ running: false, active: false, busy: false, phase: 'idle', error: '', stats: {} })
 const cacheActionBusy = ref(false)
 const cacheInstallCopy = computed(() => ({
@@ -143,33 +240,10 @@ const cacheInstallCopy = computed(() => ({
     ja: { install: 'キャッシュをインストール', reinstall: '再インストール', uninstall: 'アンインストール', hint: 'インストール後は EngineTools を終了できます。再度開くと状態を確認できます。インストール・削除前に Engine DJ を終了してください。' },
     ko: { install: '캐시 설치', reinstall: '캐시 재설치', uninstall: '캐시 제거', hint: '설치 후 EngineTools를 종료해도 캐시가 실행됩니다. 다시 열어 상태를 확인할 수 있습니다. 설치 및 제거 전 Engine DJ를 종료하세요.' },
 }[currentLang.value] || { install: 'Install cache', reinstall: 'Reinstall cache', uninstall: 'Uninstall cache', hint: 'Installed caching runs without EngineTools. Close Engine DJ before installing or uninstalling.' }))
-async function handleEngineCacheInstall(remove = false) {
-    cacheActionBusy.value = true
-    const reinstall = engineCache.value.installed
-    try {
-        const error = await (remove ? UninstallEngineCache() : InstallEngineCache())
-        if (error) { addLog(error); showErrorToast(error) }
-        else {
-            const labels = {
-                zh: ['DLL 安装完成', 'DLL 重新安装完成', 'DLL 卸载完成'],
-                en: ['DLL installed', 'DLL reinstalled', 'DLL uninstalled'],
-                ja: ['DLL をインストールしました', 'DLL を再インストールしました', 'DLL を削除しました'],
-                ko: ['DLL 설치 완료', 'DLL 재설치 완료', 'DLL 제거 완료'],
-            }[currentLang.value] || ['DLL installed', 'DLL reinstalled', 'DLL uninstalled']
-            const details = {
-                zh: ['随 Engine DJ 自动运行，无需保持 EngineTools 开启。', '已移除界面卡顿修复 DLL。'],
-                en: ['Runs with Engine DJ without keeping EngineTools open.', 'The UI fix DLL has been removed.'],
-                ja: ['Engine DJ とともに動作し、EngineTools の常駐は不要です。', '画面修復 DLL を削除しました。'],
-                ko: ['EngineTools를 열어 두지 않아도 Engine DJ와 함께 실행됩니다.', 'UI 수정 DLL이 제거되었습니다.'],
-            }[currentLang.value] || ['Runs with Engine DJ without keeping EngineTools open.', 'The UI fix DLL has been removed.']
-            showToast(labels[remove ? 2 : reinstall ? 1 : 0], 'success', details[remove ? 1 : 0])
-        }
-        await refreshEngineCache()
-    } catch (error) { addLog(String(error)); showErrorToast(String(error)) }
-    finally { cacheActionBusy.value = false }
-}
+
 let cachePoll = null
 let cachePolling = false
+let cachePollSeq = 0
 const cacheCopy = computed(() => ({
     zh: { title: '界面卡顿修复', process: '运行状态', stopped: '未启动', cache: '缓存命中', inactive: '未启用', starting: '正在启动…', stopping: '正在退出…', degraded: '未启用 · 出错', misses: '回退', refreshes: '刷新', errors: '错误' },
     en: { title: 'Engine DJ background cache', process: 'Process', stopped: 'Not running', cache: 'Cache hits', inactive: 'Inactive', starting: 'Starting…', stopping: 'Stopping…', degraded: 'Inactive · Error', misses: 'fallbacks', refreshes: 'refreshes', errors: 'errors' },
@@ -183,20 +257,32 @@ const cacheStatusLabel = computed(() => {
     if (engineCache.value.phase === 'starting') return cacheCopy.value.starting
     if (engineCache.value.phase === 'stopping') return cacheCopy.value.stopping
     if (engineCache.value.active) {
-        const { hits = 0, lookups = 0 } = engineCache.value.stats
+        const { hits = 0, lookups = 0 } = engineCache.value.stats || {}
         return `${hits} / ${lookups} (${lookups ? (hits / lookups * 100).toFixed(1) : '0.0'}%)`
     }
     return engineCache.value.error ? cacheCopy.value.degraded : cacheCopy.value.inactive
 })
-const cacheStatsLabel = computed(() => `${cacheCopy.value.misses} ${engineCache.value.stats.misses || 0} · ${cacheCopy.value.refreshes} ${engineCache.value.stats.refreshes || 0} · ${cacheCopy.value.errors} ${engineCache.value.stats.errors || 0}`)
-async function refreshEngineCache() {
-    if (cachePolling) return
-    cachePolling = true
-    try { engineCache.value = await GetEngineCacheStatus() }
-    catch (error) { engineCache.value.error = String(error) }
-    finally { cachePolling = false }
-}
+const cacheStatsLabel = computed(() => `${cacheCopy.value.misses} ${engineCache.value.stats?.misses || 0} · ${cacheCopy.value.refreshes} ${engineCache.value.stats?.refreshes || 0} · ${cacheCopy.value.errors} ${engineCache.value.stats?.errors || 0}`)
 
+async function refreshEngineCache(force = false) {
+    if (cachePolling && !force) return
+    const seq = ++cachePollSeq
+    cachePolling = true
+    try {
+        const state = await GetEngineCacheStatus()
+        if (seq === cachePollSeq && !isUnmounted) {
+            engineCache.value = state
+        }
+    } catch (error) {
+        if (seq === cachePollSeq && !isUnmounted) {
+            engineCache.value.error = errorMessage(error)
+        }
+    } finally {
+        if (seq === cachePollSeq) {
+            cachePolling = false
+        }
+    }
+}
 
 // Database state
 const backups = ref([])
@@ -204,6 +290,8 @@ const backupNote = ref('')
 const selectedBackup = ref('')
 const dbBusy = ref(false)
 const drives = ref([])
+const drivesLoading = ref(false)
+const drivesRefreshing = ref(false)
 const selectedDrive = ref('')
 
 // MSI tools state
@@ -246,11 +334,6 @@ const logBusy = ref(false)
 const cacheBusy = ref(false)
 const cacheSize = ref(0)
 
-// Tab lazy-load flags
-const dbTabLoaded = ref(false)
-const devicesTabLoaded = ref(false)
-const audioTabLoaded = ref(false)
-
 // Library stats state
 const libraryStats = ref(null)
 const libraryStatsBusy = ref(false)
@@ -262,10 +345,12 @@ const playStatsTab = ref('most') // 'most' | 'recent' | 'never'
 
 // Missing tracks state
 const missingTracks = ref([])
-const missingSelected = ref([])
+const missingSelected = ref(new Set())
 const missingTracksLibrary = ref('')
 const missingBusy = ref(false)
 const missingScanned = ref(false)
+const missingVisibleCount = ref(LIST_PAGE_SIZE)
+const visibleMissingTracks = computed(() => missingTracks.value.slice(0, missingVisibleCount.value))
 
 // BPM/Key sync state
 const syncBusy = ref(false)
@@ -279,16 +364,76 @@ const coverCompressBusy = ref(false)
 const coverCompressResult = ref(null)
 const coverCompressPlaylistId = ref(-1) // -1 = entire library
 
-// Anti-piracy easter egg state (controlled by experimental toggle)
+// Anti-piracy mode state (controlled by experimental toggle)
 const apDir = ref('')
 const apFile = ref('')
 const apPlaylistId = ref(-1)
 const apScope = ref('folder') // 'file' | 'folder' | 'playlist'
 const apBusy = ref(false)
+const apHasBackup = ref(false)
+
+// Domain-level busy coordination (aligned with Go backend domain mutexes)
+const dbDomainBusy = computed(() =>
+    dbBusy.value ||
+    missingBusy.value ||
+    libraryStatsBusy.value ||
+    playStatsBusy.value ||
+    syncBusy.value ||
+    coverCompressBusy.value
+)
+
+const audioDomainBusy = computed(() =>
+    id3Busy.value ||
+    coverCompressBusy.value ||
+    syncBusy.value ||
+    apBusy.value
+)
+
+const installDomainBusy = computed(() =>
+    fixing.value ||
+    cacheActionBusy.value ||
+    cacheBusy.value ||
+    msiBusy.value
+)
+
+const usbDomainBusy = computed(() => usbBusy.value)
+
+async function handleEngineCacheInstall(remove = false) {
+    if (installDomainBusy.value) return
+    cacheActionBusy.value = true
+    const reinstall = engineCache.value.installed
+    try {
+        await (remove ? UninstallEngineCache() : InstallEngineCache())
+        const labels = {
+            zh: ['DLL 安装完成', 'DLL 重新安装完成', 'DLL 卸载完成'],
+            en: ['DLL installed', 'DLL reinstalled', 'DLL uninstalled'],
+            ja: ['DLL をインストールしました', 'DLL を再インストールしました', 'DLL を削除しました'],
+            ko: ['DLL 설치 완료', 'DLL 재설치 완료', 'DLL 제거 완료'],
+        }[currentLang.value] || ['DLL installed', 'DLL reinstalled', 'DLL uninstalled']
+        const details = {
+            zh: ['随 Engine DJ 自动运行，无需保持 EngineTools 开启。', '已移除界面卡顿修复 DLL。'],
+            en: ['Runs with Engine DJ without keeping EngineTools open.', 'The UI fix DLL has been removed.'],
+            ja: ['Engine DJ とともに動作し、EngineTools の常駐は不要です。', '画面修復 DLL を削除しました。'],
+            ko: ['EngineTools를 열어 두지 않아도 Engine DJ와 함께 실행됩니다.', 'UI 수정 DLL이 제거되었습니다.'],
+        }[currentLang.value] || ['Runs with Engine DJ without keeping EngineTools open.', 'The UI fix DLL has been removed.']
+        showToast(labels[remove ? 2 : reinstall ? 1 : 0], 'success', details[remove ? 1 : 0])
+    } catch (error) {
+        if (!isCancelledError(error)) {
+            const msg = errorMessage(error)
+            addLog(msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        await refreshEngineCache(true)
+        cacheActionBusy.value = false
+    }
+}
 
 // Experimental features state
 const experimentalEnabled = ref(false)
+const experimentalConfirmBusy = ref(false)
 let settingsReady = false
+let suppressSettingsSave = false
 const compatibilityRecords = ref([])
 const compatibilityBusy = ref(false)
 const compatibilityText = computed(() => ({
@@ -300,7 +445,7 @@ const compatibilityText = computed(() => ({
     title: 'Compatibility checks', description: 'Saved checks are reused when files are unchanged. Clearing does not affect the installed DLL.', empty: 'No saved compatibility checks', clear: 'Clear record', clearAll: 'Clear all', checked: 'Checked at', callers: 'Call sites', validator: 'Detector', details: 'View details', refresh: 'Refresh', cleared: 'Compatibility records cleared',
 }))
 function updateCompatibilityRecords(settings) {
-    compatibilityRecords.value = Object.entries(settings.engineDJCompatibility || {})
+    compatibilityRecords.value = Object.entries(settings?.engineDJCompatibility || {})
         .map(([key, value]) => ({ ...value, key }))
         .sort((a, b) => (b.checkedAt || '').localeCompare(a.checkedAt || ''))
 }
@@ -309,44 +454,74 @@ function formatCheckTime(value) {
     return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString(currentLang.value)
 }
 async function refreshCompatibilityRecords() {
+    if (compatibilityBusy.value) return
     compatibilityBusy.value = true
-    try { updateCompatibilityRecords(await GetSettings()) }
-    catch (error) { addLog(String(error)); showErrorToast(String(error)) }
-    finally { compatibilityBusy.value = false }
+    try {
+        updateCompatibilityRecords(await GetSettings())
+    } catch (error) {
+        const msg = errorMessage(error)
+        addLog(msg)
+        showErrorToast(msg)
+    } finally {
+        compatibilityBusy.value = false
+    }
 }
 async function clearCompatibilityRecords(key = '') {
+    if (compatibilityBusy.value) return
     compatibilityBusy.value = true
     try {
         await ClearCompatibilityRecords(key)
         updateCompatibilityRecords(await GetSettings())
         showToast(compatibilityText.value.cleared)
-    } catch (error) { addLog(String(error)); showErrorToast(String(error)) }
-    finally { compatibilityBusy.value = false }
+    } catch (error) {
+        const msg = errorMessage(error)
+        addLog(msg)
+        showErrorToast(msg)
+    } finally {
+        compatibilityBusy.value = false
+    }
 }
+
 let settingsSaveQueue = Promise.resolve()
 function settingsSnapshot() {
-    return { language: currentLang.value, theme: uiTheme.value, squareCorners: squareCorners.value,
-        alwaysOnTop: alwaysOnTop.value, experimentalEnabled: experimentalEnabled.value }
+    return {
+        language: currentLang.value,
+        theme: uiTheme.value,
+        squareCorners: squareCorners.value,
+        alwaysOnTop: alwaysOnTop.value,
+        experimentalEnabled: experimentalEnabled.value,
+    }
 }
 watch([currentLang, uiTheme, squareCorners, alwaysOnTop, experimentalEnabled], () => {
-    if (!settingsReady) return
+    if (!settingsReady || suppressSettingsSave) return
     const snapshot = settingsSnapshot()
     settingsSaveQueue = settingsSaveQueue.then(() => SaveSettings(snapshot)).catch(error => {
-        addLog('Save setting.json failed: ' + error)
-        showErrorToast('setting.json: ' + error)
+        const msg = errorMessage(error)
+        addLog('Save setting.json failed: ' + msg)
+        showErrorToast('setting.json: ' + msg)
     })
 }, { flush: 'sync' })
 
 async function loadSettings() {
-    const settings = await GetSettings()
-    updateCompatibilityRecords(settings)
-    currentLang.value = settings.language || 'zh'
-    uiTheme.value = settings.theme || 'orange'
-    squareCorners.value = !!settings.squareCorners
-    alwaysOnTop.value = !!settings.alwaysOnTop
-    experimentalEnabled.value = !!settings.experimentalEnabled
-    settingsReady = true
+    try {
+        const settings = await GetSettings()
+        if (isUnmounted) return
+        updateCompatibilityRecords(settings)
+        suppressSettingsSave = true
+        try {
+            currentLang.value = settings.language || 'zh'
+            uiTheme.value = settings.theme || 'orange'
+            squareCorners.value = !!settings.squareCorners
+            alwaysOnTop.value = !!settings.alwaysOnTop
+            experimentalEnabled.value = !!settings.experimentalEnabled
+        } finally {
+            suppressSettingsSave = false
+        }
+    } finally {
+        settingsReady = true
+    }
 }
+
 const showExperimentalConfirm = ref(false)
 const experimentalCountdown = ref(0)
 let experimentalTimer = null
@@ -361,7 +536,7 @@ const konamiUrls = [
     'https://www.bilibili.com/video/BV1SqxHzoEuf',
     'https://www.bilibili.com/video/BV1j4411W7F7',
 ]
-const konamiCode = ['ArrowUp','ArrowUp','ArrowDown','ArrowDown','ArrowLeft','ArrowLeft','ArrowRight','ArrowRight','b','a']
+const konamiCode = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowLeft', 'ArrowRight', 'ArrowRight', 'b', 'a']
 const konamiProgress = ref([])
 
 // Playlist viewer state
@@ -369,7 +544,11 @@ const playlists = ref([])
 const playlistsLibrary = ref('')
 const selectedPlaylist = ref(null)
 const playlistTracks = ref([])
-const playlistLoading = ref(false)
+const playlistsLoading = ref(false)
+const playlistTracksLoading = ref(false)
+const playlistLoading = computed(() => playlistsLoading.value || playlistTracksLoading.value)
+const playlistVisibleCount = ref(LIST_PAGE_SIZE)
+const visiblePlaylistTracks = computed(() => playlistTracks.value.slice(0, playlistVisibleCount.value))
 
 // Toast notification
 const toasts = ref([])
@@ -414,38 +593,58 @@ function showErrorToast(msg) {
     showToast(msg, 'error')
 }
 
+// Confirmation dialog queue
 const confirmationQueue = ref([])
 const confirmation = computed(() => confirmationQueue.value[0])
 const confirmationBusy = ref(false)
 const confirmationLabels = computed(() => ({
     zh: ['确认', '取消'], en: ['Confirm', 'Cancel'], ja: ['確認', 'キャンセル'], ko: ['확인', '취소'],
 }[currentLang.value] || ['Confirm', 'Cancel']))
-function confirmAction(message) {
+
+watch(confirmation, current => {
+    if (current) {
+        requestAnimationFrame(() => {
+            if (!isUnmounted) document.getElementById('confirmation-cancel')?.focus()
+        })
+    }
+})
+
+function confirmAction(message, title = '') {
     return new Promise(resolve => {
-        confirmationQueue.value.push({ title: confirmationLabels.value[0], message, resolve })
-        requestAnimationFrame(() => document.getElementById('confirmation-cancel')?.focus())
+        confirmationQueue.value.push({
+            title: title || confirmationLabels.value[0],
+            message,
+            resolve,
+        })
     })
 }
+
 async function answerConfirmation(accepted) {
-    if (!confirmation.value || confirmationBusy.value) return
+    const current = confirmation.value
+    if (!current || confirmationBusy.value) return
     confirmationBusy.value = true
     try {
-        if (confirmation.value.resolve) confirmation.value.resolve(accepted)
-        else await RespondToConfirmation(confirmation.value.id, accepted)
-        confirmationQueue.value.shift()
-    } catch (error) { showErrorToast(String(error)) }
-    finally { confirmationBusy.value = false }
+        if (current.resolve) {
+            current.resolve(accepted)
+        } else {
+            await RespondToConfirmation(current.id, accepted)
+        }
+    } catch (error) {
+        const msg = errorMessage(error)
+        addLog('Confirmation response error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        if (confirmationQueue.value[0] === current) {
+            confirmationQueue.value.shift()
+        }
+        confirmationBusy.value = false
+    }
 }
 
 const cacheSizeText = computed(() => {
     if (cacheSize.value <= 0) return ''
     const mb = (cacheSize.value / 1024 / 1024).toFixed(1)
-    return (msgs.value.cacheSizeLabel || 'Cache size') + ': ' + mb + ' MB'
-})
-
-const maxPlayCount = computed(() => {
-    if (!playStats.value?.mostPlayed?.length) return 1
-    return Math.max(1, ...playStats.value.mostPlayed.map(t => t.playCount))
+    return (msgs.value.cacheSizeLabel || 'Cache Size') + ': ' + mb + ' MB'
 })
 
 const id3FileName = computed(() => {
@@ -462,53 +661,66 @@ const versionDisplay = computed(() => {
 })
 
 const utf8StatusText = computed(() => {
-    if (!msgs.value) return ''
-    const status = utf8Enabled.value ? msgs.value.utf8Enabled : msgs.value.utf8Disabled
+    const status = utf8Enabled.value ? (msgs.value?.utf8Enabled || '') : (msgs.value?.utf8Disabled || '')
+    if (!status) return ''
     const acp = acpValue.value ? ` (ACP=${acpValue.value})` : ''
     return `${status}${acp}`
 })
 
 const manifestStatusText = computed(() => {
-    if (!msgs.value) return ''
-    return manifestConfigured.value ? msgs.value.manifestExists : msgs.value.manifestNotExists
+    return manifestConfigured.value ? (msgs.value?.manifestExists || '') : (msgs.value?.manifestNotExists || '')
 })
 
 const adminStatusText = computed(() => {
-    if (!msgs.value) return ''
-    return isAdmin.value ? msgs.value.adminYes : msgs.value.adminNo
+    return isAdmin.value ? (msgs.value?.adminYes || '') : (msgs.value?.adminNo || '')
 })
 
 const stemsStatusText = computed(() => {
-    if (!msgs.value) return ''
-    return stemsDetected.value ? msgs.value.stemsDetected : msgs.value.stemsNotFound
+    return stemsDetected.value ? (msgs.value?.stemsDetected || '') : (msgs.value?.stemsNotFound || '')
 })
 
 const dbPathDisplay = computed(() => {
     return dbPath.value || msgs.value?.dbLibraryNotFound || '—'
 })
 
+// ---- Activity Log ----
+let nextLogId = 0
+let logScrollRaf = null
 const logs = ref([])
 const logContainer = ref(null)
 
-function appendLog(entry) {
-    logs.value.push(entry)
-    if (logs.value.length > 2000) logs.value.splice(0, logs.value.length - 2000)
-    requestAnimationFrame(() => {
+function scheduleLogScroll() {
+    if (logScrollRaf !== null || !consoleExpanded.value || isUnmounted) return
+    logScrollRaf = requestAnimationFrame(() => {
+        logScrollRaf = null
         if (logContainer.value) {
             logContainer.value.scrollTop = logContainer.value.scrollHeight
         }
     })
 }
 
+watch(consoleExpanded, expanded => {
+    if (expanded) scheduleLogScroll()
+})
+
+function appendLog(entry) {
+    const text = String(entry ?? '')
+    logs.value.push({ id: ++nextLogId, text })
+    if (logs.value.length > 2000) logs.value.splice(0, logs.value.length - 2000)
+    scheduleLogScroll()
+}
+
 function addLog(message) {
-    Promise.resolve().then(() => WriteFrontendLog(String(message))).catch(error => appendLog('Log write failed: ' + error))
+    Promise.resolve().then(() => WriteFrontendLog(String(message))).catch(error => appendLog('Log write failed: ' + errorMessage(error)))
 }
 function logWindowError(event) { addLog('Unhandled frontend error: ' + (event.error?.stack || event.message)) }
 function logUnhandledRejection(event) { addLog('Unhandled promise rejection: ' + (event.reason?.stack || String(event.reason))) }
 
 async function loadMessages() {
-    msgs.value = await GetMessages()
-    languages.value = await GetAvailableLanguages()
+    const [loadedMsgs, loadedLangs] = await Promise.all([GetMessages(), GetAvailableLanguages()])
+    if (isUnmounted) return
+    msgs.value = loadedMsgs || {}
+    languages.value = Array.isArray(loadedLangs) ? loadedLangs : []
     updateMarqueeTexts()
 }
 
@@ -520,179 +732,310 @@ function updateMarqueeTexts() {
         m.marqueeFree || 'This program is free. If you paid, request a refund.',
         m.marqueeStar || 'If you like this project, please give it a Star on GitHub.',
     ]
+    if (currentMarquee.value >= marqueeTexts.value.length) {
+        currentMarquee.value = 0
+    }
+}
+
+// ---- Status & Library Switch Coordination ----
+let playlistsLoadSeq = 0
+let playlistTracksSeq = 0
+let drivesLoadSeq = 0
+let backupsLoadSeq = 0
+let usbCheckSeq = 0
+let deviceRefreshTimer = null
+
+function resetLibraryScopedState() {
+    playlistsLoadSeq++
+    playlistTracksSeq++
+    playlistsLoading.value = false
+    playlistTracksLoading.value = false
+    playlistsLibrary.value = ''
+    playlists.value = []
+    selectedPlaylist.value = null
+    playlistTracks.value = []
+    playlistVisibleCount.value = LIST_PAGE_SIZE
+    libraryStats.value = null
+    playStats.value = null
+    missingTracks.value = []
+    missingSelected.value = new Set()
+    missingVisibleCount.value = LIST_PAGE_SIZE
+    missingScanned.value = false
+    missingTracksLibrary.value = ''
+    syncPreviewTracks.value = []
+    syncPreviewLoaded.value = false
+    syncPreviewLibrary.value = ''
+    syncResult.value = null
+    coverCompressResult.value = null
+    apPlaylistId.value = -1
+    coverCompressPlaylistId.value = -1
+    apHasBackup.value = false
+}
+
+async function applyStatus(status) {
+    if (!status || isUnmounted) return
+    installPath.value = status.installPath || ''
+    engineVersion.value = status.engineVersion || ''
+    windowsVersion.value = status.windowsVersion || ''
+    utf8Enabled.value = !!status.utf8Enabled
+    acpValue.value = status.acpValue || ''
+    manifestConfigured.value = !!status.manifestConfigured
+    isAdmin.value = !!status.isAdmin
+    stemsDetected.value = !!status.stemsDetected
+    dbDetected.value = !!status.dbDetected
+    processRunning.value = !!status.processRunning
+    runningProcesses.value = Array.isArray(status.runningProcesses) ? status.runningProcesses : []
+
+    const previousLibrary = dbPath.value
+    const nextLibrary = status.dbPath || ''
+    dbPath.value = nextLibrary
+    if (nextLibrary) {
+        selectedDrive.value = extractDriveLetter(nextLibrary)
+    } else if (!status.dbDetected) {
+        selectedDrive.value = ''
+    }
+    if (nextLibrary !== previousLibrary) {
+        resetLibraryScopedState()
+        if (nextLibrary) {
+            await loadPlaylists()
+        }
+    }
+}
+
+function scheduleDeviceRefresh() {
+    if (isUnmounted) return
+    if (deviceRefreshTimer) clearTimeout(deviceRefreshTimer)
+    deviceRefreshTimer = setTimeout(() => {
+        deviceRefreshTimer = null
+        if (isUnmounted) return
+        void loadDrives()
+        void checkUSBDrive()
+    }, 300)
+}
+
+async function handleStatusUpdateEvent(status) {
+    if (isUnmounted) return
+    if (status && typeof status === 'object') {
+        await applyStatus(status)
+    } else {
+        await detectStatus()
+    }
+    scheduleDeviceRefresh()
 }
 
 async function detectStatus() {
     loading.value = true
     try {
         const status = await GetStatus()
-        installPath.value = status.installPath || ''
-        engineVersion.value = status.engineVersion || ''
-        windowsVersion.value = status.windowsVersion || ''
-        utf8Enabled.value = status.utf8Enabled || false
-        acpValue.value = status.acpValue || ''
-        manifestConfigured.value = status.manifestConfigured || false
-        isAdmin.value = status.isAdmin || false
-        stemsDetected.value = status.stemsDetected || false
-        dbDetected.value = status.dbDetected || false
-        const previousLibrary = dbPath.value
-        dbPath.value = status.dbPath || ''
-        if (dbPath.value !== previousLibrary) {
-            playlistsLibrary.value = ''
-            playlists.value = []
-            apPlaylistId.value = -1
-            coverCompressPlaylistId.value = -1
-            if (dbPath.value) await loadPlaylists()
-        }
-        processRunning.value = status.processRunning || false
-        runningProcesses.value = status.runningProcesses || []
+        await applyStatus(status)
     } catch (e) {
-        addLog('Error: ' + e)
+        addLog('Error: ' + errorMessage(e))
+    } finally {
+        loading.value = false
     }
-    loading.value = false
 }
 
 async function handleFix() {
+    if (installDomainBusy.value) return
     if (utf8Enabled.value) {
-        try { showToast(await HandleUTF8AlreadyEnabled(), 'warning') }
-        catch (error) { addLog(String(error)); showErrorToast(String(error)) }
+        try {
+            showToast(await HandleUTF8AlreadyEnabled(), 'warning')
+        } catch (error) {
+            const msg = errorMessage(error)
+            addLog(msg)
+            showErrorToast(msg)
+        }
         return
     }
 
     fixing.value = true
-    showProgress.value = true
-    progress.value = 0
-
+    beginProgress()
     try {
-        const result = await FixUnicodeIssues()
-        if (result === 'ok') {
-            manifestConfigured.value = true
-            showToast([msgs.value.fixComplete || 'Fix complete', msgs.value.fixCompleteTip].filter(Boolean).join('\n'))
-        } else if (result !== 'cancelled') showErrorToast(result || msgs.value.fixFailed || 'Fix failed')
+        await FixUnicodeIssues()
+        showToast([msgs.value.fixComplete || 'Fix Complete', msgs.value.fixCompleteTip].filter(Boolean).join('\n'))
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(String(e))
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg || msgs.value.fixFailed || 'Fix Failed')
+        }
+    } finally {
+        fixing.value = false
+        finishProgress()
     }
-
-    fixing.value = false
-    setTimeout(() => {
-        showProgress.value = false
-    }, 1000)
-    await detectStatus()
 }
 
 async function handleRestore() {
+    if (installDomainBusy.value) return
     fixing.value = true
-    showProgress.value = true
-    progress.value = 0
-
+    beginProgress()
     try {
-        const result = await RestoreUnicodeFix()
-        if (result === 'ok') showToast([msgs.value.restoreComplete || 'Restore complete', msgs.value.restoreCompleteTip].filter(Boolean).join('\n'))
-        else if (result !== 'cancelled') showErrorToast(result || msgs.value.fixFailed || 'Restore failed')
+        await RestoreUnicodeFix()
+        showToast([msgs.value.restoreComplete || 'Restore Complete', msgs.value.restoreCompleteTip].filter(Boolean).join('\n'))
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(String(e))
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg || msgs.value.fixFailed || 'Restore Failed')
+        }
+    } finally {
+        fixing.value = false
+        finishProgress()
     }
-
-    fixing.value = false
-    setTimeout(() => {
-        showProgress.value = false
-    }, 1000)
-    await detectStatus()
 }
 
 async function handleOpenRegionSettings() {
-    await OpenRegionSettings()
+    try {
+        await OpenRegionSettings()
+    } catch (e) {
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    }
 }
 
 async function openInstallDir() {
-    await OpenInstallDir()
+    try {
+        await OpenInstallDir()
+    } catch (e) {
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    }
 }
 
 async function openStemsDir() {
-    await OpenStemsDir()
+    try {
+        await OpenStemsDir()
+    } catch (e) {
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    }
 }
 
 async function openDBDir() {
-    await OpenDBDir()
+    try {
+        await OpenDBDir()
+    } catch (e) {
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    }
 }
 
 // ---- Database tab ----
 
 async function refreshBackups() {
+    const seq = ++backupsLoadSeq
     try {
-        backups.value = await ListBackups()
+        const list = await ListBackups()
+        if (seq !== backupsLoadSeq || isUnmounted) return
+        backups.value = Array.isArray(list) ? list : []
+        if (selectedBackup.value && !backups.value.some(b => b.filename === selectedBackup.value)) {
+            selectedBackup.value = ''
+        }
     } catch (e) {
-        addLog('Error: ' + e)
+        if (seq !== backupsLoadSeq || isUnmounted) return
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
         backups.value = []
+        selectedBackup.value = ''
     }
 }
 
 async function handleBackup() {
+    if (dbDomainBusy.value) return
     dbBusy.value = true
     try {
         await BackupDatabase(backupNote.value || '')
         backupNote.value = ''
         await refreshBackups()
-        showToast(msgs.value.dbBackupComplete || 'Backup complete')
+        showToast(msgs.value.dbBackupComplete || 'Backup Complete')
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.dbBackupError || 'Backup failed')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg || msgs.value.dbBackupError || 'Backup Failed')
+        }
+    } finally {
+        dbBusy.value = false
     }
-    dbBusy.value = false
 }
 
 async function handleRestoreDB() {
-    if (!selectedBackup.value) return
+    if (dbDomainBusy.value || !selectedBackup.value) return
     dbBusy.value = true
     try {
-        const result = await RestoreDatabase(selectedBackup.value)
-        if (result === 'ok') showToast(msgs.value.dbRestoreComplete || 'Restore complete')
-        else if (result !== 'cancelled') showErrorToast(result || msgs.value.fixFailed || 'Restore failed')
+        await RestoreDatabase(selectedBackup.value)
+        showToast(msgs.value.dbRestoreComplete || 'Database Restore Complete')
+        resetLibraryScopedState()
+        if (dbPath.value) {
+            await loadPlaylists()
+        }
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.dbRestoreConfirmTitle || 'Restore failed')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg || msgs.value.fixFailed || 'Restore Failed')
+        }
+    } finally {
+        dbBusy.value = false
     }
-    dbBusy.value = false
 }
 
 async function handleOptimize() {
+    if (dbDomainBusy.value) return
     dbBusy.value = true
     try {
         await OptimizeDatabase()
-        showToast(msgs.value.dbOptimizeComplete || 'Optimization complete')
+        showToast(msgs.value.dbOptimizeComplete || 'Optimize Complete')
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.dbOptimizeButton || 'Optimization failed')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        dbBusy.value = false
     }
-    dbBusy.value = false
 }
 
 async function handleRepair() {
+    if (dbDomainBusy.value) return
     dbBusy.value = true
     try {
         await RepairDatabase()
-        showToast(msgs.value.dbRepairComplete || 'Repair complete')
+        showToast(msgs.value.dbRepairComplete || 'Repair Complete')
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.dbRepairButton || 'Repair failed')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        dbBusy.value = false
     }
-    dbBusy.value = false
-    await detectStatus()
 }
 
 // ---- Library Stats ----
 
 async function handleLibraryStats() {
+    if (dbDomainBusy.value) return
+    const library = dbPath.value
     libraryStatsBusy.value = true
     try {
-        libraryStats.value = await GetLibraryStats()
+        const stats = await GetLibraryStats()
+        if (dbPath.value === library && !isUnmounted) {
+            libraryStats.value = stats
+        }
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.libraryStatsTitle || '曲库统计失败')
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        libraryStatsBusy.value = false
     }
-    libraryStatsBusy.value = false
 }
 
 function formatDuration(seconds) {
@@ -709,193 +1052,300 @@ function formatBytes(bytes) {
     return (bytes / (1024 * 1024)).toFixed(0) + ' MB'
 }
 
+function handleListScroll(event, totalLength, visibleRef) {
+    const el = event?.target
+    if (!el || visibleRef.value >= totalLength) return
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
+        visibleRef.value = Math.min(totalLength, visibleRef.value + LIST_PAGE_SIZE)
+    }
+}
+function handlePlaylistScroll(event) {
+    handleListScroll(event, playlistTracks.value.length, playlistVisibleCount)
+}
+function handleMissingScroll(event) {
+    handleListScroll(event, missingTracks.value.length, missingVisibleCount)
+}
+
 // ---- Play Stats ----
 
 async function handlePlayStats() {
+    if (dbDomainBusy.value) return
+    const library = dbPath.value
     playStatsBusy.value = true
     try {
-        playStats.value = await GetPlayStats()
+        const stats = await GetPlayStats()
+        if (dbPath.value === library && !isUnmounted) {
+            playStats.value = stats
+        }
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.playHistoryTitle || '播放统计失败')
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        playStatsBusy.value = false
     }
-    playStatsBusy.value = false
 }
 
 // ---- Missing Tracks ----
 
+async function scanMissingInternal(library) {
+    missingSelected.value = new Set()
+    missingVisibleCount.value = LIST_PAGE_SIZE
+    const tracks = await ScanMissingTracks(library)
+    if (dbPath.value !== library || isUnmounted) return
+    missingTracksLibrary.value = library
+    missingTracks.value = Array.isArray(tracks) ? tracks : []
+    missingScanned.value = true
+}
+
 async function handleScanMissing() {
+    if (dbDomainBusy.value) return
+    const library = dbPath.value
     missingBusy.value = true
-    missingSelected.value = []
     try {
-        const library = dbPath.value
-        const tracks = await ScanMissingTracks(library)
-        if (dbPath.value !== library) {
-            missingBusy.value = false
-            return
-        }
-        missingTracksLibrary.value = library
-        missingTracks.value = tracks
-        missingScanned.value = true
+        await scanMissingInternal(library)
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.missingTracksScan || '扫描失败')
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        missingBusy.value = false
     }
-    missingBusy.value = false
 }
 
 function toggleMissingTrack(id) {
-    const idx = missingSelected.value.indexOf(id)
-    if (idx === -1) missingSelected.value.push(id)
-    else missingSelected.value.splice(idx, 1)
+    if (dbDomainBusy.value) return
+    const next = new Set(missingSelected.value)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    missingSelected.value = next
 }
 
 function toggleAllMissing() {
-    if (missingSelected.value.length === missingTracks.value.length) {
-        missingSelected.value = []
+    if (dbDomainBusy.value) return
+    if (missingSelected.value.size === missingTracks.value.length) {
+        missingSelected.value = new Set()
     } else {
-        missingSelected.value = missingTracks.value.map(t => t.id)
+        missingSelected.value = new Set(missingTracks.value.map(t => t.id))
     }
 }
 
 async function handleRemoveMissing() {
-    if (missingBusy.value) return
+    if (dbDomainBusy.value) return
     const library = missingTracksLibrary.value
-    if (library !== dbPath.value) return
-    const ids = [...missingSelected.value]
+    if (!library || library !== dbPath.value) return
+    const ids = Array.from(missingSelected.value)
     if (ids.length === 0) return
+
     missingBusy.value = true
-    const ok = await confirmAction(`确认从数据库删除 ${ids.length} 条缺失记录？此操作不可撤销。`)
-    if (!ok) {
-        missingBusy.value = false
-        return
-    }
     try {
-        if (await RemoveMissingTracks(ids, library) !== 'ok') throw new Error('删除缺失记录失败')
-        showToast(`已删除 ${ids.length} 条记录`)
-        await handleScanMissing()
+        const ok = await confirmAction(
+            fmtMsg(
+                msgs.value.missingRemoveConfirmMessage || 'Remove %d missing track record(s) from the database? This action cannot be undone.',
+                ids.length
+            ),
+            msgs.value.missingRemoveConfirmTitle || msgs.value.missingTracksRemove || confirmationLabels.value[0]
+        )
+        if (!ok || dbPath.value !== library || isUnmounted) return
+        const removed = await RemoveMissingTracks(ids, library)
+        showToast(fmtMsg(msgs.value.missingRemovedToast || 'Removed %d missing track record(s)', removed))
+        await scanMissingInternal(library)
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.missingTracksRemove || '删除失败')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        missingBusy.value = false
     }
-    missingBusy.value = false
 }
 
 // ---- BPM/Key Sync ----
 
 async function handleLoadSyncPreview() {
+    if (dbDomainBusy.value || audioDomainBusy.value) return
+    const library = dbPath.value
+    syncBusy.value = true
     syncPreviewLoaded.value = false
     try {
-        const library = dbPath.value
         const tracks = await GetSyncableTracks(library)
-        if (dbPath.value !== library) return
+        if (dbPath.value !== library || isUnmounted) return
         syncPreviewLibrary.value = library
-        syncPreviewTracks.value = tracks
+        syncPreviewTracks.value = Array.isArray(tracks) ? tracks : []
         syncPreviewLoaded.value = true
+        if (syncPreviewTracks.value.length === 0) {
+            showToast(msgs.value.syncNoTracksToast || 'No analyzed tracks available to sync', 'info')
+        }
     } catch (e) {
-        addLog('Error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        syncBusy.value = false
     }
 }
 
 async function handleSyncBPMKey() {
-    if (!syncPreviewLoaded.value || syncBusy.value || syncPreviewLibrary.value !== dbPath.value) return
-    const library = syncPreviewLibrary.value
-    syncBusy.value = true
-    const ok = await confirmAction(`将向 ${syncPreviewTracks.value.length} 个文件写回 BPM 和 Key 标签。确认继续？`)
-    if (!ok) {
-        syncBusy.value = false
+    if (dbDomainBusy.value || audioDomainBusy.value) return
+    if (!syncPreviewLoaded.value || syncPreviewLibrary.value !== dbPath.value) return
+    if (syncPreviewTracks.value.length === 0) {
+        showToast(msgs.value.syncNoTracksToast || 'No analyzed tracks available to sync', 'info')
         return
     }
-    syncResult.value = null
+    const library = syncPreviewLibrary.value
+    syncBusy.value = true
+    let progressStarted = false
     try {
+        const ok = await confirmAction(
+            fmtMsg(
+                msgs.value.syncConfirmMessage || 'Write BPM and key tags back to %d audio file(s). Continue?',
+                syncPreviewTracks.value.length
+            ),
+            msgs.value.syncConfirmTitle || msgs.value.bpmKeySyncTitle || confirmationLabels.value[0]
+        )
+        if (!ok || dbPath.value !== library || isUnmounted) return
+        syncResult.value = null
+        beginProgress()
+        progressStarted = true
         const result = await SyncBPMKeyToTags(library)
-        if (result.error) throw new Error(result.error)
+        if (result?.error) throw new Error(result.error)
+        if (result?.cancelled || isUnmounted) return
         syncResult.value = result
         if (result.success > 0) {
-            showToast(`写回完成：${result.success} 成功`)
+            showToast(fmtMsg(msgs.value.syncCompletedToast || 'Write-back complete: %d succeeded', result.success))
         }
         if (result.failed > 0) {
-            showErrorToast(`${result.failed} 个文件写入失败`)
+            showErrorToast(fmtMsg(msgs.value.syncPartialFailedToast || '%d file(s) failed to write', result.failed))
+        }
+        if (result.success === 0 && result.failed === 0) {
+            showToast(msgs.value.syncNoTracksToast || 'No analyzed tracks available to sync', 'info')
         }
     } catch (e) {
         syncResult.value = null
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.bpmKeySyncTitle || '写回失败')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        syncBusy.value = false
+        if (progressStarted) finishProgress()
     }
-    syncBusy.value = false
 }
 
 // ---- Cover Art Compression ----
 
 async function handleCompressCovers() {
-    if (coverCompressBusy.value) return
+    if (dbDomainBusy.value || audioDomainBusy.value || !dbDetected.value) return
     const library = dbPath.value
     const playlistId = coverCompressPlaylistId.value
     if (playlistId >= 0 && playlistsLibrary.value !== library) return
-    const scope = playlistId < 0 ? (msgs.value.coverCompressAllLibrary || '全部曲库') : `播放列表 ${playlistId}`
+    const selectedPl = playlistId >= 0 ? playlists.value.find(p => p.id === playlistId) : null
+    const scope = playlistId < 0
+        ? (msgs.value.coverCompressAllLibrary || 'Entire Library')
+        : (selectedPl?.title || `${msgs.value.tabPlaylist || 'Playlists'} #${playlistId}`)
+
     coverCompressBusy.value = true
-    const ok = await confirmAction(`将压缩 ${scope} 中所有大于 1 MB 的封面至 1 MB 以内。此操作会修改音频文件的 ID3 标签。\n\n确认继续？`)
-    if (!ok) {
-        coverCompressBusy.value = false
-        return
-    }
-    coverCompressResult.value = null
+    let progressStarted = false
     try {
+        const ok = await confirmAction(
+            fmtMsg(
+                msgs.value.coverCompressConfirmMessage || 'Compress all cover art larger than 1 MB in %s to under 1 MB. This modifies audio file tags.\n\nContinue?',
+                scope
+            ),
+            msgs.value.coverCompressConfirmTitle || msgs.value.coverCompressTitle || confirmationLabels.value[0]
+        )
+        if (!ok || dbPath.value !== library || isUnmounted) return
+        coverCompressResult.value = null
+        beginProgress()
+        progressStarted = true
         const r = await CompressCovers(playlistId, 1024, library)
-        if (r.error) throw new Error(r.error)
+        if (r?.error) throw new Error(r.error)
+        if (r?.cancelled || isUnmounted) return
         coverCompressResult.value = r
-        if (r.compressed > 0) {
-            const saved = r.savedBytes > 1048576
-                ? (r.savedBytes / 1048576).toFixed(1) + ' MB'
-                : Math.round(r.savedBytes / 1024) + ' KB'
-            showToast(`压缩完成：${r.compressed} 首，节省 ${saved}`)
+        const compressed = Number(r.compressed || 0)
+        const failed = Number(r.failed || 0)
+        if (compressed > 0 && failed > 0) {
+            showToast(
+                fmtMsg(msgs.value.coverCompressPartialFailedToast || 'Compressed %d track(s), but %d failed', compressed, failed),
+                'warning'
+            )
+        } else if (compressed === 0 && failed > 0) {
+            showErrorToast(fmtMsg(msgs.value.coverCompressFailedToast || 'Cover compression failed: %d error(s)', failed))
+        } else if (compressed > 0) {
+            const savedBytes = Number(r.savedBytes || 0)
+            const saved = savedBytes >= 1048576
+                ? (savedBytes / 1048576).toFixed(1) + ' MB'
+                : Math.round(savedBytes / 1024) + ' KB'
+            showToast(fmtMsg(msgs.value.coverCompressCompletedToast || 'Compressed %d track(s), saved %s', compressed, saved))
         } else {
-            showToast('所有封面已在 1 MB 以内，无需压缩')
+            showToast(msgs.value.coverCompressAllSmallToast || 'All covers are already under 1 MB')
         }
     } catch (e) {
         coverCompressResult.value = null
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.coverCompressTitle || '封面压缩失败')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        coverCompressBusy.value = false
+        if (progressStarted) finishProgress()
     }
-    coverCompressBusy.value = false
 }
 
 async function handleAnalyzeLogs() {
+    if (logBusy.value) return
     logBusy.value = true
     try {
         logStats.value = await AnalyzeLogs()
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.logAnalysisTitle || 'Log analysis failed')
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
         logStats.value = null
+    } finally {
+        logBusy.value = false
     }
-    logBusy.value = false
 }
 
 async function handleOpenLogsDir() {
     try {
         await OpenLogsDir()
     } catch (e) {
-        addLog('Error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
     }
 }
 
 async function handleClearCache() {
+    if (installDomainBusy.value) return
     cacheBusy.value = true
     try {
         await CleanCache()
-        cacheSize.value = 0
+        try {
+            cacheSize.value = await GetCacheSize()
+        } catch (_) {
+            cacheSize.value = 0
+        }
         showToast(msgs.value.cacheCleanComplete || 'Cache cleared')
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.cacheCleanTitle || 'Cache clear failed')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        cacheBusy.value = false
     }
-    cacheBusy.value = false
 }
 
 // ---- Experimental Features ----
 
-async function handleExperimentalToggle() {
+function handleExperimentalToggle() {
+    if (experimentalConfirmBusy.value) return
     if (experimentalEnabled.value) {
         experimentalEnabled.value = false
         return
@@ -905,59 +1355,85 @@ async function handleExperimentalToggle() {
     clearInterval(experimentalTimer)
     experimentalTimer = setInterval(() => {
         experimentalCountdown.value--
-        if (experimentalCountdown.value <= 0) clearInterval(experimentalTimer)
+        if (experimentalCountdown.value <= 0) {
+            clearInterval(experimentalTimer)
+            experimentalTimer = null
+        }
     }, 1000)
 }
 
 function cancelExperimental() {
+    if (experimentalConfirmBusy.value) return
     showExperimentalConfirm.value = false
     clearInterval(experimentalTimer)
+    experimentalTimer = null
     experimentalCountdown.value = 0
 }
 
 async function confirmExperimental() {
-    if (experimentalCountdown.value > 0) return
+    if (experimentalCountdown.value > 0 || experimentalConfirmBusy.value) return
+    experimentalConfirmBusy.value = true
     try {
-        const result = await LogExperimentalEnabled()
-        if (result !== 'ok') throw new Error(result)
+        await LogExperimentalEnabled()
         experimentalEnabled.value = true
+        showExperimentalConfirm.value = false
     } catch (e) {
-        addLog('Error logging experimental enable: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error logging experimental enable: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        experimentalConfirmBusy.value = false
     }
-    showExperimentalConfirm.value = false
 }
 
-// ---- Konami Code ----
+// ---- Global Keyboard (Escape for confirmation + Konami Code) ----
 
 function handleKeydown(e) {
+    if (e.key === 'Escape' && confirmation.value) {
+        e.preventDefault()
+        void answerConfirmation(false)
+        return
+    }
+    if (confirmation.value) return
+    const tag = e.target?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return
+
     const expected = konamiCode[konamiProgress.value.length]
     if (e.key === expected) {
         konamiProgress.value = [...konamiProgress.value, e.key]
         if (konamiProgress.value.length === konamiCode.length) {
             konamiProgress.value = []
             const url = konamiUrls[Math.floor(Math.random() * konamiUrls.length)]
-            window.open(url, '_blank')
+            BrowserOpenURL(url)
         }
     } else {
         konamiProgress.value = e.key === konamiCode[0] ? [e.key] : []
     }
 }
 
+// ---- Anti-Piracy ----
+
 async function handlePickApDir() {
+    if (audioDomainBusy.value) return
     try {
         const dir = await ID3PickDir()
-        if (dir) apDir.value = dir
+        if (dir && !isUnmounted) apDir.value = dir
     } catch (e) {
-        addLog('Error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
     }
 }
 
 async function handlePickApFile() {
+    if (audioDomainBusy.value) return
     try {
         const path = await ID3PickFile()
-        if (path) apFile.value = path
+        if (path && !isUnmounted) apFile.value = path
     } catch (e) {
-        addLog('Error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
     }
 }
 
@@ -973,126 +1449,224 @@ function apIsReady() {
     return apPlaylistId.value >= 0
 }
 
+let apBackupSeq = 0
+async function refreshApBackupStatus() {
+    const seq = ++apBackupSeq
+    if (!apIsReady()) {
+        apHasBackup.value = false
+        return
+    }
+    const scope = apScope.value
+    const dir = apDir.value
+    const fileKey = apBackupKey()
+    const plId = apPlaylistId.value
+    const lib = dbPath.value
+    if (scope === 'playlist' && (!lib || playlistsLibrary.value !== lib)) {
+        apHasBackup.value = false
+        return
+    }
+    try {
+        let exists = false
+        if (scope === 'folder') {
+            exists = await ID3HasAntiPiracyBackup(dir)
+        } else if (scope === 'file') {
+            exists = await ID3HasAntiPiracyBackupKey(fileKey)
+        } else {
+            exists = await ID3HasAntiPiracyBackupPlaylist(plId, lib)
+        }
+        if (seq === apBackupSeq && !isUnmounted) {
+            apHasBackup.value = !!exists
+        }
+    } catch (e) {
+        if (seq === apBackupSeq && !isUnmounted) {
+            apHasBackup.value = false
+        }
+        addLog('Anti-piracy backup status check failed: ' + errorMessage(e))
+    }
+}
+
+watch([apScope, apDir, apFile, apPlaylistId, dbPath, playlistsLibrary], () => {
+    void refreshApBackupStatus()
+})
+
 async function handleAntiPiracyV1() {
-    if (apBusy.value) return
-    if (!apIsReady()) return
+    if (audioDomainBusy.value || !apIsReady()) return
     const library = dbPath.value
     const scope = apScope.value
     if (scope === 'playlist' && playlistsLibrary.value !== library) return
+    if (apHasBackup.value) {
+        showErrorToast(msgs.value.antiPiracyBackupExistsError || 'An active backup already exists for this target. Restore it before running again')
+        return
+    }
     const directory = apDir.value
     const file = apFile.value
     const playlistId = apPlaylistId.value
     const backupKey = apBackupKey()
+
     apBusy.value = true
-    const ok = await confirmAction('防偷歌 v1：清除所选范围内所有音频文件的ID3标签（操作前自动备份）。确认执行？')
-    if (!ok) {
-        apBusy.value = false
-        return
-    }
     try {
+        const ok = await confirmAction(
+            msgs.value.antiPiracyV1ConfirmMessage || 'Back up and clear basic identifying tags for selected audio files. Continue?',
+            msgs.value.antiPiracyV1ConfirmTitle || msgs.value.antiPiracyV1Button || confirmationLabels.value[0]
+        )
+        if (!ok || isUnmounted || (scope === 'playlist' && dbPath.value !== library)) return
+        let count = 0
         if (scope === 'folder') {
-            await ID3AntiPiracyV1(directory)
+            count = await ID3AntiPiracyV1(directory)
         } else if (scope === 'file') {
-            await ID3AntiPiracyV1Paths([file], backupKey)
+            count = await ID3AntiPiracyV1Paths([file], backupKey)
         } else {
-            const result = await ID3AntiPiracyV1Playlist(playlistId, library)
-            if (result !== 'ok') throw new Error('播放列表防偷歌执行失败，请查看日志')
+            count = await ID3AntiPiracyV1Playlist(playlistId, library)
         }
-        showToast('v1 执行完成')
+        showToast(fmtMsg(msgs.value.antiPiracyV1DoneToast || 'v1 complete: cleared basic tags on %d file(s)', count))
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(String(e))
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        apBusy.value = false
+        await refreshApBackupStatus()
     }
-    apBusy.value = false
 }
 
 async function handleAntiPiracyV2() {
-    if (apBusy.value) return
-    if (!apIsReady()) return
+    if (audioDomainBusy.value || !apIsReady()) return
+    const library = dbPath.value
+    const scope = apScope.value
+    if (scope === 'file') {
+        showErrorToast(msgs.value.antiPiracyNeedTwoTracksToast || 'v2 shuffle requires at least 2 supported audio files')
+        return
+    }
+    if (scope === 'playlist' && playlistsLibrary.value !== library) return
+    if (apHasBackup.value) {
+        showErrorToast(msgs.value.antiPiracyBackupExistsError || 'An active backup already exists for this target. Restore it before running again')
+        return
+    }
+    const directory = apDir.value
+    const playlistId = apPlaylistId.value
+
+    apBusy.value = true
+    try {
+        const ok = await confirmAction(
+            msgs.value.antiPiracyV2ConfirmMessage || 'Back up and shuffle basic identifying tags across selected audio files. Continue?',
+            msgs.value.antiPiracyV2ConfirmTitle || msgs.value.antiPiracyV2Button || confirmationLabels.value[0]
+        )
+        if (!ok || isUnmounted || (scope === 'playlist' && dbPath.value !== library)) return
+        let count = 0
+        if (scope === 'folder') {
+            count = await ID3AntiPiracyV2(directory)
+        } else {
+            count = await ID3AntiPiracyV2Playlist(playlistId, library)
+        }
+        showToast(fmtMsg(msgs.value.antiPiracyV2DoneToast || 'v2 complete: shuffled basic tags on %d file(s)', count))
+    } catch (e) {
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        apBusy.value = false
+        await refreshApBackupStatus()
+    }
+}
+
+async function handleAntiPiracyRestore() {
+    if (audioDomainBusy.value || !apIsReady()) return
     const library = dbPath.value
     const scope = apScope.value
     if (scope === 'playlist' && playlistsLibrary.value !== library) return
     const directory = apDir.value
-    const file = apFile.value
-    const playlistId = apPlaylistId.value
     const backupKey = apBackupKey()
+    const playlistId = apPlaylistId.value
+
     apBusy.value = true
-    const ok = await confirmAction('防偷歌 v2：随机打乱所选范围内所有音频文件的ID3标签（操作前自动备份）。确认执行？')
-    if (!ok) {
-        apBusy.value = false
-        return
-    }
     try {
+        const ok = await confirmAction(
+            msgs.value.antiPiracyRestoreConfirmMessage || 'Restore the original tags for the selected scope from backup?',
+            msgs.value.antiPiracyRestoreConfirmTitle || msgs.value.antiPiracyRestoreButton || confirmationLabels.value[0]
+        )
+        if (!ok || isUnmounted || (scope === 'playlist' && dbPath.value !== library)) return
+        let count = 0
         if (scope === 'folder') {
-            await ID3AntiPiracyV2(directory)
+            count = await ID3AntiPiracyRestore(directory)
         } else if (scope === 'file') {
-            await ID3AntiPiracyV2Paths([file], backupKey)
+            count = await ID3AntiPiracyRestorePaths(backupKey)
         } else {
-            const result = await ID3AntiPiracyV2Playlist(playlistId, library)
-            if (result !== 'ok') throw new Error('播放列表防偷歌执行失败，请查看日志')
+            count = await ID3AntiPiracyRestorePlaylist(playlistId, library)
         }
-        showToast('v2 执行完成')
+        showToast(fmtMsg(msgs.value.antiPiracyRestoreDoneToast || 'Restore complete: restored tags on %d file(s)', count))
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(String(e))
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        apBusy.value = false
+        await refreshApBackupStatus()
     }
-    apBusy.value = false
 }
 
-async function handleAntiPiracyRestore() {
-    if (apBusy.value) return
-    if (!apIsReady()) return
-    const library = dbPath.value
-    if (apScope.value === 'playlist' && playlistsLibrary.value !== library) return
-    apBusy.value = true
-    try {
-        let result
-        if (apScope.value === 'folder') {
-            result = await ID3AntiPiracyRestore(apDir.value)
-        } else if (apScope.value === 'file') {
-            result = await ID3AntiPiracyRestorePaths(apBackupKey())
-        } else {
-            result = await ID3AntiPiracyRestorePlaylist(apPlaylistId.value, library)
-        }
-        if (result !== 'ok') throw new Error('防偷歌恢复失败，请查看日志')
-        showToast('恢复完成')
-    } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(String(e))
-    }
-    apBusy.value = false
-}
+// ---- Playlists & Drives ----
 
 async function loadPlaylists() {
-    playlistLoading.value = true
-    try {
-        const library = dbPath.value
-        const items = await ListPlaylists(library)
-        if (dbPath.value === library) {
-            if (playlistsLibrary.value !== library) {
-                apPlaylistId.value = -1
-                coverCompressPlaylistId.value = -1
-            }
-            playlistsLibrary.value = library
-            playlists.value = items
-        }
-    } catch (e) {
-        addLog('Error: ' + e)
+    const library = dbPath.value
+    if (!library) {
+        playlistsLoadSeq++
+        playlistsLoading.value = false
+        playlistsLibrary.value = ''
         playlists.value = []
+        return
     }
-    playlistLoading.value = false
+    const seq = ++playlistsLoadSeq
+    playlistsLoading.value = true
+    try {
+        const items = await ListPlaylists(library)
+        if (seq !== playlistsLoadSeq || dbPath.value !== library || isUnmounted) return
+        if (playlistsLibrary.value !== library) {
+            apPlaylistId.value = -1
+            coverCompressPlaylistId.value = -1
+        }
+        playlistsLibrary.value = library
+        playlists.value = Array.isArray(items) ? items : []
+    } catch (e) {
+        if (seq !== playlistsLoadSeq || isUnmounted) return
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+        playlists.value = []
+    } finally {
+        if (seq === playlistsLoadSeq) {
+            playlistsLoading.value = false
+        }
+    }
 }
 
 async function handleSelectPlaylist(pl) {
+    if (!pl) return
+    const library = dbPath.value
+    const seq = ++playlistTracksSeq
     selectedPlaylist.value = pl
-    playlistLoading.value = true
+    playlistVisibleCount.value = LIST_PAGE_SIZE
+    playlistTracksLoading.value = true
     try {
-        playlistTracks.value = await GetPlaylistTracks(pl.id)
+        const tracks = await GetPlaylistTracks(pl.id)
+        if (seq !== playlistTracksSeq || dbPath.value !== library || selectedPlaylist.value?.id !== pl.id || isUnmounted) return
+        playlistTracks.value = Array.isArray(tracks) ? tracks : []
     } catch (e) {
-        addLog('Error: ' + e)
+        if (seq !== playlistTracksSeq || isUnmounted) return
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
         playlistTracks.value = []
+    } finally {
+        if (seq === playlistTracksSeq) {
+            playlistTracksLoading.value = false
+        }
     }
-    playlistLoading.value = false
 }
 
 function formatTime(seconds) {
@@ -1103,42 +1677,86 @@ function formatTime(seconds) {
 }
 
 async function loadDrives() {
+    const seq = ++drivesLoadSeq
+    drivesLoading.value = true
     try {
-        drives.value = await ListDrives()
+        const list = await ListDrives()
+        if (seq === drivesLoadSeq && !isUnmounted) {
+            drives.value = Array.isArray(list) ? list : []
+        }
     } catch (e) {
-        addLog('Error: ' + e)
-        drives.value = []
+        if (seq === drivesLoadSeq && !isUnmounted) {
+            addLog('Error: ' + errorMessage(e))
+            drives.value = []
+        }
+    } finally {
+        if (seq === drivesLoadSeq) {
+            drivesLoading.value = false
+        }
+    }
+}
+
+async function handleRefreshDrives() {
+    if (dbDomainBusy.value || drivesLoading.value || drivesRefreshing.value) return
+    drivesRefreshing.value = true
+    try {
+        try {
+            const status = await Refresh()
+            await applyStatus(status)
+        } catch (e) {
+            addLog('Refresh error: ' + errorMessage(e))
+        }
+        await Promise.all([loadDrives(), refreshBackups()])
+    } finally {
+        drivesRefreshing.value = false
     }
 }
 
 async function handleClickDrive(driveInfo) {
+    if (dbDomainBusy.value || !driveInfo?.letter) return
+    const prevDrive = selectedDrive.value
     selectedDrive.value = driveInfo.letter
     dbBusy.value = true
     try {
-        await SelectDrive(driveInfo.letter)
-        // Backend emits statusUpdate which triggers detectStatus() via event listener
+        const status = await SelectDrive(driveInfo.letter)
+        await applyStatus(status)
     } catch (e) {
-        addLog('Error: ' + e)
+        selectedDrive.value = prevDrive
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        dbBusy.value = false
     }
-    dbBusy.value = false
 }
 
-// ---- Tools tab (MSI cleanup) ----
+// ---- Devices tab (MSI cleanup) ----
+
+async function scanMSIInternal() {
+    msiSelected.value = []
+    const orphans = await ScanMSIOrphans()
+    if (isUnmounted) return
+    msiOrphans.value = Array.isArray(orphans) ? orphans : []
+    msiScanned.value = true
+}
 
 async function handleScanMSI() {
+    if (installDomainBusy.value) return
     msiBusy.value = true
-    msiSelected.value = []
     try {
-        msiOrphans.value = await ScanMSIOrphans()
-        msiScanned.value = true
+        await scanMSIInternal()
     } catch (e) {
-        addLog('Error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
         msiOrphans.value = []
+    } finally {
+        msiBusy.value = false
     }
-    msiBusy.value = false
 }
 
 function toggleMSI(code) {
+    if (installDomainBusy.value) return
     const idx = msiSelected.value.indexOf(code)
     if (idx === -1) {
         msiSelected.value.push(code)
@@ -1148,307 +1766,602 @@ function toggleMSI(code) {
 }
 
 async function handleCleanMSI() {
-    if (msiSelected.value.length === 0) return
+    if (installDomainBusy.value || msiSelected.value.length === 0) return
+    const codes = [...msiSelected.value]
     msiBusy.value = true
     try {
-        const result = await CleanMSIOrphans(msiSelected.value)
-        if (result === 'ok') {
-            showToast(msgs.value.msiCleanComplete || 'Cleanup complete')
-            await handleScanMSI()
-        } else if (result !== 'cancelled') showErrorToast(result || msgs.value.msiCleanError || 'Cleanup failed')
+        await CleanMSIOrphans(codes)
+        showToast(msgs.value.msiCleanComplete || 'Cleanup Complete')
+        await scanMSIInternal()
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(String(e))
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg || msgs.value.msiCleanError || 'Cleanup Failed')
+        }
+    } finally {
+        msiBusy.value = false
     }
-    msiBusy.value = false
 }
 
 // ---- ID3 Editor ----
 
+let id3LoadSeq = 0
+
+function clearID3Selection() {
+    if (audioDomainBusy.value) return
+    id3LoadSeq++
+    editingTrack.value = null
+    id3File.value = ''
+    id3Title.value = ''
+    id3Artist.value = ''
+    id3Album.value = ''
+    id3Year.value = ''
+    id3Genre.value = ''
+    id3Cover.value = ''
+}
+
 async function handleEditTrackFromPlaylist(track) {
-    if (!track.path) return
-    editingTrack.value = track
-    id3File.value = track.path
-    await loadID3(track.path)
-    // Navigate to Tools tab so the user sees the dedicated editor
-    await switchTab('audio')
+    if (!track?.path || audioDomainBusy.value) return
+    const loadPromise = loadID3(track.path, track)
+    void switchTab('audio')
+    await loadPromise
 }
 
 async function handleID3Pick() {
-    const path = await ID3PickFile()
-    if (!path) return
-    editingTrack.value = null
-    id3File.value = path
-    await loadID3(path)
-}
-
-async function handleID3FileDrop(event) {
-    id3DragOver.value = false
-    const files = event.dataTransfer?.files
-    if (!files?.length) return
-    const audioExts = /\.(mp3|flac|wav|aiff|aif)$/i
-    for (const f of files) {
-        if (audioExts.test(f.name)) {
-            // In Wails WebView2, file.path may be available
-            const path = f.path || ''
-            if (path) {
-                editingTrack.value = null
-                id3File.value = path
-                await loadID3(path)
-                return
-            }
+    if (audioDomainBusy.value) return
+    try {
+        const path = await ID3PickFile()
+        if (!path || isUnmounted || audioDomainBusy.value) return
+        await loadID3(path, null)
+    } catch (e) {
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
         }
     }
-    // Fallback: open file picker if path unavailable
-    await handleID3Pick()
 }
 
-async function loadID3(path) {
+function handleID3DragOver() {
+    if (!audioDomainBusy.value) {
+        id3DragOver.value = true
+    }
+}
+
+async function handleID3DropPaths(paths) {
+    id3DragOver.value = false
+    if (isUnmounted || activeTab.value !== 'audio' || audioDomainBusy.value) return
+    if (!Array.isArray(paths) || paths.length === 0) return
+    const match = paths.find(p => typeof p === 'string' && SUPPORTED_AUDIO_EXT_RE.test(p.trim()))
+    if (!match) {
+        showErrorToast(msgs.value.id3UnsupportedDropToast || 'Unsupported file format. Drop a supported audio file (MP3 / FLAC / WAV / AIFF / M4A / OGG)')
+        return
+    }
+    await loadID3(match, null)
+}
+
+async function loadID3(path, track = null) {
+    if (!path) return
+    const seq = ++id3LoadSeq
     id3Busy.value = true
     try {
         const info = await ID3ReadTag(path)
-        id3Title.value = info.title || ''
-        id3Artist.value = info.artist || ''
-        id3Album.value = info.album || ''
-        id3Year.value = info.year || ''
-        id3Genre.value = info.genre || ''
-        id3Cover.value = await ID3GetCover(path) || ''
+        if (seq !== id3LoadSeq || isUnmounted) return
+        editingTrack.value = track
+        id3File.value = path
+        id3Title.value = info?.title || ''
+        id3Artist.value = info?.artist || ''
+        id3Album.value = info?.album || ''
+        id3Year.value = info?.year || ''
+        id3Genre.value = info?.genre || ''
+        id3Cover.value = ''
+        let cover = ''
+        try {
+            cover = (await ID3GetCover(path)) || ''
+        } catch (coverErr) {
+            addLog('ID3 cover read error: ' + errorMessage(coverErr))
+        }
+        if (seq !== id3LoadSeq || id3File.value !== path || isUnmounted) return
+        id3Cover.value = cover
     } catch (e) {
-        addLog('Error: ' + e)
+        if (seq !== id3LoadSeq || isUnmounted) return
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        if (seq === id3LoadSeq) {
+            id3Busy.value = false
+        }
     }
-    id3Busy.value = false
 }
 
 async function handleID3Save() {
-    if (!id3File.value) return
+    if (audioDomainBusy.value || !id3File.value) return
+    const targetPath = id3File.value
     id3Busy.value = true
     try {
-        await ID3WriteTag(id3File.value, id3Title.value, id3Artist.value, id3Album.value, id3Year.value, id3Genre.value)
+        await ID3WriteTag(targetPath, id3Title.value, id3Artist.value, id3Album.value, id3Year.value, id3Genre.value)
+        if (id3File.value === targetPath && !isUnmounted) {
+            showToast(msgs.value.id3SaveSuccessToast || 'Tags saved')
+        }
     } catch (e) {
-        addLog('Error: ' + e)
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        id3Busy.value = false
     }
-    id3Busy.value = false
 }
 
 async function handleID3SetCover() {
-    if (!id3File.value) return
+    if (audioDomainBusy.value || !id3File.value) return
+    const targetPath = id3File.value
     id3Busy.value = true
     try {
-        const res = await ID3SetCover(id3File.value)
-        if (res === 'ok') {
-            id3Cover.value = await ID3GetCover(id3File.value) || ''
+        await ID3SetCover(targetPath, '')
+        if (id3File.value === targetPath && !isUnmounted) {
+            try {
+                const updatedCover = (await ID3GetCover(targetPath)) || ''
+                if (id3File.value === targetPath && !isUnmounted) {
+                    id3Cover.value = updatedCover
+                }
+            } catch (coverErr) {
+                addLog('ID3 cover reload error: ' + errorMessage(coverErr))
+            }
+            showToast(msgs.value.id3CoverSetToast || 'Cover updated')
         }
     } catch (e) {
-        addLog('Error: ' + e)
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        id3Busy.value = false
     }
-    id3Busy.value = false
 }
 
 async function handleID3ClearCover() {
-    if (!id3File.value) return
+    if (audioDomainBusy.value || !id3File.value) return
+    const targetPath = id3File.value
     id3Busy.value = true
     try {
-        await ID3ClearCover(id3File.value)
-        id3Cover.value = ''
+        await ID3ClearCover(targetPath)
+        if (id3File.value === targetPath && !isUnmounted) {
+            id3Cover.value = ''
+            showToast(msgs.value.id3CoverClearedToast || 'Cover removed')
+        }
     } catch (e) {
-        addLog('Error: ' + e)
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        id3Busy.value = false
     }
-    id3Busy.value = false
 }
 
 async function handleID3ClearAll() {
-    if (!id3File.value) return
+    if (audioDomainBusy.value || !id3File.value) return
+    const targetPath = id3File.value
     id3Busy.value = true
     try {
-        await ID3ClearAll(id3File.value)
-        id3Title.value = ''
-        id3Artist.value = ''
-        id3Album.value = ''
-        id3Year.value = ''
-        id3Genre.value = ''
-        id3Cover.value = ''
+        const ok = await confirmAction(
+            msgs.value.id3ClearAllConfirmMessage || 'Clear all metadata tags and embedded cover art from this file? This cannot be undone.',
+            msgs.value.id3ClearAllConfirmTitle || msgs.value.id3ClearAllButton || confirmationLabels.value[0]
+        )
+        if (!ok || id3File.value !== targetPath || isUnmounted) return
+        await ID3ClearAll(targetPath)
+        if (id3File.value === targetPath && !isUnmounted) {
+            id3Title.value = ''
+            id3Artist.value = ''
+            id3Album.value = ''
+            id3Year.value = ''
+            id3Genre.value = ''
+            id3Cover.value = ''
+            showToast(msgs.value.id3AllClearedToast || 'All tags cleared')
+        }
     } catch (e) {
-        addLog('Error: ' + e)
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        id3Busy.value = false
     }
-    id3Busy.value = false
 }
 
 // ---- USB Unlock ----
 
 async function checkUSBDrive() {
+    const seq = ++usbCheckSeq
     try {
-        usbDrive.value = await USBUnlockAvailable()
-    } catch (e) {
+        const drive = await USBUnlockAvailable()
+        if (seq !== usbCheckSeq || isUnmounted) return
+        const nextDrive = drive || ''
+        if (nextDrive !== usbDrive.value) {
+            usbBlockers.value = []
+        }
+        usbDrive.value = nextDrive
+    } catch (_) {
+        if (seq !== usbCheckSeq || isUnmounted) return
         usbDrive.value = ''
+        usbBlockers.value = []
     }
 }
 
 async function handleUSBScan() {
-    if (!usbDrive.value) return
+    if (usbDomainBusy.value || !usbDrive.value) return
+    const drive = usbDrive.value
     usbBusy.value = true
     try {
-        usbBlockers.value = await USBUnlockScan(usbDrive.value)
+        const blockers = await USBUnlockScan(drive)
+        if (isUnmounted) return
+        usbBlockers.value = Array.isArray(blockers) ? blockers : []
+        if (usbBlockers.value.length === 0) {
+            showToast(msgs.value.usbNoBlockersToast || 'No blocking processes found', 'info')
+        }
     } catch (e) {
-        addLog('Error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
         usbBlockers.value = []
+    } finally {
+        usbBusy.value = false
     }
-    usbBusy.value = false
 }
 
 async function handleUSBUnlock() {
-    if (!usbDrive.value) return
+    if (usbDomainBusy.value || !usbDrive.value) return
+    const drive = usbDrive.value
     usbBusy.value = true
     try {
-        await USBUnlockKill(usbDrive.value)
+        const ok = await confirmAction(
+            fmtMsg(
+                msgs.value.usbUnlockConfirmMessage || 'Terminate non-Engine DJ processes locking drive %s? Unsaved data in those programs may be lost.',
+                drive
+            ),
+            msgs.value.usbUnlockConfirmTitle || msgs.value.usbUnlockTitle || confirmationLabels.value[0]
+        )
+        if (!ok || isUnmounted) return
+        const killed = await USBUnlockKill(drive)
         usbBlockers.value = []
+        if (killed > 0) {
+            showToast(fmtMsg(msgs.value.usbUnlockSuccessToast || 'Terminated %d blocking process(es)', killed))
+        } else {
+            showToast(msgs.value.usbNoBlockersToast || 'No blocking processes found', 'info')
+        }
         await checkUSBDrive()
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.usbUnlockTitle || 'USB unlock failed')
+        if (!isCancelledError(e)) {
+            const msg = errorMessage(e)
+            addLog('Error: ' + msg)
+            showErrorToast(msg)
+        }
+    } finally {
+        usbBusy.value = false
     }
-    usbBusy.value = false
 }
 
 // ---- MIDI 2.0 ----
 
 async function checkMIDI2Status() {
     try {
-        midi2Status.value = await MIDI2Status()
-    } catch (e) {
-        midi2Status.value = 'unavailable'
+        const status = await MIDI2Status()
+        if (!isUnmounted) midi2Status.value = status || 'unavailable'
+    } catch (_) {
+        if (!isUnmounted) midi2Status.value = 'unavailable'
     }
 }
 
 async function handleMIDI2Disable() {
+    if (midi2Busy.value) return
     midi2Busy.value = true
     try {
-        const res = await MIDI2Disable()
-        addLog(res)
+        await MIDI2Disable()
+        showToast(msgs.value.midi2DisabledToast || 'MIDI 2.0 disabled (restart Windows for full effect)')
         await checkMIDI2Status()
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.midi2Title || 'MIDI 2.0 disable failed')
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        midi2Busy.value = false
     }
-    midi2Busy.value = false
 }
 
 async function handleMIDI2Enable() {
+    if (midi2Busy.value) return
     midi2Busy.value = true
     try {
-        const res = await MIDI2Enable()
-        addLog(res)
+        await MIDI2Enable()
+        showToast(msgs.value.midi2EnabledToast || 'MIDI 2.0 re-enabled (restart Windows for full effect)')
         await checkMIDI2Status()
     } catch (e) {
-        addLog('Error: ' + e)
-        showErrorToast(msgs.value.midi2Title || 'MIDI 2.0 enable failed')
+        const msg = errorMessage(e)
+        addLog('Error: ' + msg)
+        showErrorToast(msg)
+    } finally {
+        midi2Busy.value = false
     }
-    midi2Busy.value = false
 }
 
 async function switchTab(tab) {
     activeTab.value = tab
-    if (tab === 'diagnostics') await refreshCompatibilityRecords()
-    if (tab === 'database' && !dbTabLoaded.value) {
-        await loadDrives()
-        await refreshBackups()
-        await loadPlaylists()
-        dbTabLoaded.value = true
+    if (tab === 'diagnostics') {
+        void refreshCompatibilityRecords()
+        try {
+            const size = await GetCacheSize()
+            if (!isUnmounted) cacheSize.value = size
+        } catch (_) {}
     }
-    if (tab === 'devices' && !devicesTabLoaded.value) {
-        await checkUSBDrive()
-        await checkMIDI2Status()
-        devicesTabLoaded.value = true
+    if (tab === 'database') {
+        await Promise.all([
+            loadDrives(),
+            refreshBackups(),
+            dbPath.value && playlistsLibrary.value !== dbPath.value ? loadPlaylists() : Promise.resolve(),
+        ])
     }
-    if (tab === 'audio' && !audioTabLoaded.value) {
-        if (playlists.value.length === 0) await loadPlaylists()
-        audioTabLoaded.value = true
+    if (tab === 'devices') {
+        await Promise.all([checkUSBDrive(), checkMIDI2Status()])
+    }
+    if (tab === 'audio') {
+        if (dbPath.value && (playlists.value.length === 0 || playlistsLibrary.value !== dbPath.value)) {
+            await loadPlaylists()
+        }
+        await refreshApBackupStatus()
     }
 }
 
 async function openGitHub() {
-    await OpenRepository()
+    try {
+        await OpenRepository()
+    } catch (e) {
+        addLog('Error: ' + errorMessage(e))
+    }
 }
 
-async function changeLanguage(lang) {
-    const error = await SetLanguage(lang)
-    if (error) { addLog(error); showErrorToast(error); return }
-    currentLang.value = lang
-    await loadMessages()
-    await detectStatus()
+let langSeq = 0
+let langQueue = Promise.resolve()
+function changeLanguage(lang) {
+    if (!lang) return Promise.resolve()
+    const seq = ++langSeq
+    const run = async () => {
+        if (seq !== langSeq || isUnmounted) return
+        try {
+            await SetLanguage(lang)
+            if (seq !== langSeq || isUnmounted) return
+            suppressSettingsSave = true
+            try {
+                currentLang.value = lang
+            } finally {
+                suppressSettingsSave = false
+            }
+            await loadMessages()
+        } catch (e) {
+            if (seq !== langSeq || isUnmounted) return
+            const msg = errorMessage(e)
+            addLog('SetLanguage failed: ' + msg)
+            showErrorToast(msg)
+        }
+    }
+    langQueue = langQueue.then(run, run)
+    return langQueue
 }
 
-async function checkForUpdates() {
+async function checkForUpdates(manual = false) {
+    if (checkingUpdate.value) return
     checkingUpdate.value = true
     try {
         const result = await CheckForUpdates(APP_VERSION_LABEL)
-        if (result.error) {
+        if (isUnmounted) return
+        if (result?.error) {
             addLog('Update check failed: ' + result.error)
-        } else if (result.hasUpdate) {
+            if (manual) showErrorToast(result.error)
+        } else if (result?.hasUpdate) {
+            if (!isAllowedUpdateURL(result.url)) {
+                const msg = 'Blocked untrusted release URL: ' + String(result.url || '')
+                addLog(msg)
+                if (manual) showErrorToast(msg)
+                return
+            }
             updateAvailable.value = true
             updateInfo.value = result
             addLog('New version available: ' + result.version)
         } else {
+            updateAvailable.value = false
+            updateInfo.value = result || null
             addLog('You are using the latest version')
+            if (manual) {
+                showToast(msgs.value.updateUpToDateToast || 'You are using the latest version', 'info')
+            }
         }
     } catch (e) {
-        addLog('Update check error: ' + e)
+        const msg = errorMessage(e)
+        addLog('Update check error: ' + msg)
+        if (manual) showErrorToast(msg)
+    } finally {
+        checkingUpdate.value = false
     }
-    checkingUpdate.value = false
 }
 
-async function openUpdatePage() {
-    if (updateInfo.value && updateInfo.value.url) {
-        window.open(updateInfo.value.url, '_blank')
+function openUpdatePage() {
+    const url = updateInfo.value?.url
+    if (!isAllowedUpdateURL(url)) {
+        addLog('Blocked untrusted update URL: ' + String(url || ''))
+        return
     }
+    BrowserOpenURL(url)
 }
 
 let marqueeInterval = null
+let updateCheckTimer = null
+const eventUnsubscribers = []
 
 onMounted(async () => {
-    EventsOn('log', appendLog)
+    isUnmounted = false
+
+    // Register Wails event subscriptions and global listeners synchronously before any await
+    // so backend confirmation/status/log events and file drops are never missed or leaked.
+    eventUnsubscribers.push(EventsOn('log', appendLog))
+    eventUnsubscribers.push(EventsOn('confirmation', request => {
+        if (!isUnmounted && request) {
+            confirmationQueue.value.push(request)
+        }
+    }))
+    eventUnsubscribers.push(EventsOn('progress', value => {
+        if (!isUnmounted) {
+            progress.value = Math.max(0, Math.min(100, Number(value || 0) * 100))
+        }
+    }))
+    eventUnsubscribers.push(EventsOn('statusUpdate', status => {
+        void handleStatusUpdateEvent(status)
+    }))
+
+    try {
+        OnFileDrop((_x, _y, paths) => {
+            void handleID3DropPaths(paths)
+        }, true)
+    } catch (error) {
+        addLog('OnFileDrop registration failed: ' + errorMessage(error))
+    }
+
     window.addEventListener('error', logWindowError)
     window.addEventListener('unhandledrejection', logUnhandledRejection)
-    try { logs.value = [...new Set([...(await GetLogEntries()), ...logs.value])].slice(-2000) }
-    catch (error) { addLog(String(error)) }
-    try { await loadSettings() }
-    catch (error) { addLog('Load setting.json failed: ' + error); showErrorToast(String(error)) }
-    window.addEventListener('resize', syncWindowState)
-    await syncWindowState()
-    await refreshEngineCache()
-    cachePoll = setInterval(refreshEngineCache, 2000)
-    WindowSetAlwaysOnTop(alwaysOnTop.value)
-    await loadMessages()
-
-    EventsOn('confirmation', request => {
-        confirmationQueue.value.push(request)
-        requestAnimationFrame(() => document.getElementById('confirmation-cancel')?.focus())
-    })
-    EventsOn('progress', (value) => { progress.value = value * 100 })
-    EventsOn('statusUpdate', async () => { await detectStatus() })
-
-    await detectStatus()
-    try { cacheSize.value = await GetCacheSize() } catch (_) {}
-
-    // Konami Code listener
+    window.addEventListener('resize', handleWindowResize)
     window.addEventListener('keydown', handleKeydown)
 
+    try {
+        const initial = await GetLogEntries()
+        if (!isUnmounted && Array.isArray(initial)) {
+            const existing = new Set(logs.value.map(entry => entry.text))
+            const merged = [
+                ...initial.filter(line => !existing.has(line)).map(text => ({ id: ++nextLogId, text })),
+                ...logs.value,
+            ].slice(-2000)
+            logs.value = merged
+        }
+    } catch (error) {
+        addLog(errorMessage(error))
+    }
+    if (isUnmounted) return
+
+    try {
+        await loadSettings()
+    } catch (error) {
+        const msg = errorMessage(error)
+        addLog('Load setting.json failed: ' + msg)
+        showErrorToast(msg)
+    }
+    if (isUnmounted) return
+
+    await syncWindowState()
+    if (isUnmounted) return
+
+    await refreshEngineCache(true)
+    if (isUnmounted) return
+
+    cachePoll = setInterval(() => {
+        void refreshEngineCache(false)
+    }, 2000)
+
+    try {
+        WindowSetAlwaysOnTop(alwaysOnTop.value)
+    } catch (_) {}
+
+    try {
+        await loadMessages()
+    } catch (error) {
+        addLog('Load messages failed: ' + errorMessage(error))
+    }
+    if (isUnmounted) return
+
+    await detectStatus()
+    if (isUnmounted) return
+
+    try {
+        const size = await GetCacheSize()
+        if (!isUnmounted) cacheSize.value = size
+    } catch (_) {}
+    if (isUnmounted) return
+
     marqueeInterval = setInterval(() => {
-        currentMarquee.value = (currentMarquee.value + 1) % marqueeTexts.value.length
+        if (marqueeTexts.value.length > 1) {
+            currentMarquee.value = (currentMarquee.value + 1) % marqueeTexts.value.length
+        }
     }, 5000)
 
-    setTimeout(() => { checkForUpdates() }, 1000)
+    updateCheckTimer = setTimeout(() => {
+        updateCheckTimer = null
+        if (!isUnmounted) void checkForUpdates(false)
+    }, 1000)
 })
+
 onUnmounted(() => {
+    isUnmounted = true
+
+    for (const off of eventUnsubscribers) {
+        try {
+            if (typeof off === 'function') off()
+        } catch (_) {}
+    }
+    eventUnsubscribers.length = 0
+
+    try {
+        OnFileDropOff()
+    } catch (_) {}
+
     for (const timer of toastTimers.values()) clearTimeout(timer)
     toastTimers.clear()
+
+    if (cachePoll) {
+        clearInterval(cachePoll)
+        cachePoll = null
+    }
+    if (marqueeInterval) {
+        clearInterval(marqueeInterval)
+        marqueeInterval = null
+    }
+    if (experimentalTimer) {
+        clearInterval(experimentalTimer)
+        experimentalTimer = null
+    }
+    if (updateCheckTimer) {
+        clearTimeout(updateCheckTimer)
+        updateCheckTimer = null
+    }
+    if (progressHideTimer) {
+        clearTimeout(progressHideTimer)
+        progressHideTimer = null
+    }
+    if (resizeDebounceTimer) {
+        clearTimeout(resizeDebounceTimer)
+        resizeDebounceTimer = null
+    }
+    if (deviceRefreshTimer) {
+        clearTimeout(deviceRefreshTimer)
+        deviceRefreshTimer = null
+    }
+    if (logScrollRaf !== null) {
+        cancelAnimationFrame(logScrollRaf)
+        logScrollRaf = null
+    }
+
     for (const request of confirmationQueue.value) {
         if (request.resolve) request.resolve(false)
         else RespondToConfirmation(request.id, false).catch(() => {})
     }
+    confirmationQueue.value = []
+
     window.removeEventListener('error', logWindowError)
     window.removeEventListener('unhandledrejection', logUnhandledRejection)
-    if (cachePoll) clearInterval(cachePoll)
-    window.removeEventListener('resize', syncWindowState)
+    window.removeEventListener('resize', handleWindowResize)
+    window.removeEventListener('keydown', handleKeydown)
 })
 </script>
 
@@ -1461,18 +2374,18 @@ onUnmounted(() => {
                     <strong id="confirmation-title" class="toast-title">{{ confirmation.title }}</strong>
                     <p id="confirmation-message" class="toast-description">{{ confirmation.message }}</p>
                     <div class="confirmation-actions">
-                        <button id="confirmation-cancel" class="btn btn-secondary no-drag" :disabled="confirmationBusy" @click="answerConfirmation(false)">{{ confirmationLabels[1] }}</button>
-                        <button class="btn btn-primary no-drag" :disabled="confirmationBusy" @click="answerConfirmation(true)">{{ confirmationLabels[0] }}</button>
+                        <button id="confirmation-cancel" type="button" class="btn btn-secondary no-drag" :disabled="confirmationBusy" @click="answerConfirmation(false)">{{ msgs.cancelButton || confirmationLabels[1] }}</button>
+                        <button type="button" class="btn btn-primary no-drag" :disabled="confirmationBusy" @click="answerConfirmation(true)">{{ confirmationLabels[0] }}</button>
                     </div>
                 </div>
-                <button class="toast-close no-drag" :disabled="confirmationBusy" :aria-label="uiText.closeWindow" @click="answerConfirmation(false)">×</button>
+                <button type="button" class="toast-close no-drag" :disabled="confirmationBusy" :aria-label="uiText.closeWindow" @click="answerConfirmation(false)">×</button>
             </section>
         </Transition>
         <TransitionGroup name="toast" tag="div" class="toast-list" @after-enter="startToastTimer">
             <div v-for="toast in toasts" :key="toast.id" :data-toast-id="toast.id" class="toast" :class="'toast-' + toast.type" :role="toast.type === 'error' ? 'alert' : 'status'">
                 <svg class="notification-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path :d="toastIcons[toast.type] || toastIcons.info"/></svg>
                 <div class="toast-copy"><strong class="toast-title">{{ toast.title }}</strong><p class="toast-description">{{ toast.description }}</p></div>
-                <button class="toast-close no-drag" :aria-label="uiText.closeWindow" @click="closeToast(toast.id)">×</button>
+                <button type="button" class="toast-close no-drag" :aria-label="uiText.closeWindow" @click="closeToast(toast.id)">×</button>
             </div>
         </TransitionGroup>
     </div>
@@ -1485,18 +2398,18 @@ onUnmounted(() => {
             <span class="marquee-text" :key="currentMarquee">{{ marqueeTexts[currentMarquee] }}</span>
         </div>
         <div class="header-right">
-            <span v-if="updateAvailable" class="update-badge no-drag" @click="openUpdatePage" :title="msgs.updateTooltip || 'New version available'">
+            <button v-if="updateAvailable" type="button" class="update-badge no-drag" @click="openUpdatePage" :title="msgs.updateTooltip || 'New version available'" :aria-label="msgs.updateTooltip || msgs.updateBadge || 'Update'">
                 {{ msgs.updateBadge || 'Update' }}
-            </span>
+            </button>
             <span v-else-if="checkingUpdate" class="update-badge no-drag checking">
                 {{ msgs.updateChecking || 'Checking...' }}
             </span>
-            <span class="github-link no-drag" @click="openGitHub">
-                <svg class="github-icon" viewBox="0 0 16 16" fill="currentColor" width="16" height="16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-            </span>
-            <span class="author-handle no-drag" @click="openGitHub">@LaokeQwQ</span>
-            <button class="update-check-btn no-drag" @click="checkForUpdates" title="Check for updates">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="github-link no-drag" @click="openGitHub" aria-label="GitHub" title="GitHub">
+                <svg class="github-icon" viewBox="0 0 16 16" fill="currentColor" width="16" height="16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+            </button>
+            <button type="button" class="author-handle no-drag" @click="openGitHub" aria-label="GitHub @LaokeQwQ">@LaokeQwQ</button>
+            <button type="button" class="update-check-btn no-drag" :disabled="checkingUpdate" @click="checkForUpdates(true)" :title="msgs.updateCheckButton || 'Check for Updates'" :aria-label="msgs.updateCheckButton || 'Check for Updates'">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polyline points="23 4 23 10 17 10"></polyline>
                     <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
                 </svg>
@@ -1521,7 +2434,7 @@ onUnmounted(() => {
             <div v-for="group in ['workspace', 'maintenance', 'preferences']" :key="group" class="nav-group">
                 <div class="nav-group-title">{{ uiText[group] }}</div>
                 <button v-for="item in navigation.filter(entry => entry.group === group)" :key="item.id"
-                    class="nav-item" :class="{ active: activeTab === item.id }"
+                    type="button" class="nav-item" :class="{ active: activeTab === item.id }"
                     :aria-current="activeTab === item.id ? 'page' : undefined" @click="switchTab(item.id)">
                     <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
                     <span>{{ item.title }}</span>
@@ -1549,14 +2462,16 @@ onUnmounted(() => {
                 <span class="info-label">{{ msgs.installPathLabel || 'Path' }}</span>
                 <span class="info-value-group">
                     <span class="info-value" :class="{ muted: !installPath }" :title="installPath">{{ pathDisplay }}</span>
-                    <span
+                    <button
                         v-if="installPath"
+                        type="button"
                         class="folder-btn no-drag"
-                        :title="msgs.installPathLabel || 'Path'"
+                        :title="msgs.installPathLabel || 'Install Path'"
+                        :aria-label="msgs.installPathLabel || 'Install Path'"
                         @click="openInstallDir"
                     >
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                    </span>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    </button>
                 </span>
             </div>
             <div class="info-row">
@@ -1600,22 +2515,25 @@ onUnmounted(() => {
                     <div class="status-title">{{ msgs.stemsStatusLabel || 'STEM Processor' }}</div>
                     <div class="status-detail">{{ stemsStatusText }}</div>
                 </div>
-                <span
+                <button
                     v-if="stemsDetected"
+                    type="button"
                     class="folder-btn no-drag"
                     :title="msgs.stemsStatusLabel || 'STEM Processor'"
+                    :aria-label="msgs.stemsStatusLabel || 'STEM Processor'"
                     @click="openStemsDir"
                 >
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                </span>
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                </button>
             </div>
         </div>
 
         <div class="actions status-actions">
             <button
+                type="button"
                 class="btn btn-primary no-drag"
                 @click="handleFix"
-                :disabled="fixing || !installPath"
+                :disabled="installDomainBusy || !installPath"
             >
                 <span v-if="fixing" class="loading-spinner"></span>
                 <span class="fix-button-label">{{ fixing ? (msgs.progressFixing || 'Fixing...') : (msgs.fixButton || 'Fix Unicode Character Encoding Issues').replace(/\s*([（(])/, '\n$1') }}</span>
@@ -1623,15 +2541,17 @@ onUnmounted(() => {
 
             <button
                 v-if="manifestConfigured"
+                type="button"
                 class="btn btn-restore-all no-drag"
                 @click="handleRestore"
-                :disabled="fixing || !installPath"
+                :disabled="installDomainBusy || !installPath"
             >
                 {{ msgs.restoreButton || 'Restore Fix' }}
             </button>
 
             <button
                 v-if="utf8Enabled"
+                type="button"
                 class="btn btn-secondary no-drag"
                 @click="handleOpenRegionSettings"
             >
@@ -1677,12 +2597,12 @@ onUnmounted(() => {
                 </div>
             </div>
             <div class="actions status-actions">
-                <button class="btn btn-primary no-drag" @click="handleEngineCacheInstall(false)"
-                    :disabled="cacheActionBusy || engineCache.busy || engineCache.running || engineCache.installStatus === 'conflict' || !installPath">
+                <button type="button" class="btn btn-primary no-drag" @click="handleEngineCacheInstall(false)"
+                    :disabled="installDomainBusy || engineCache.busy || engineCache.running || engineCache.installStatus === 'conflict' || !installPath">
                     {{ engineCache.installed ? cacheInstallCopy.reinstall : cacheInstallCopy.install }}
                 </button>
-                <button class="btn btn-restore-all no-drag" @click="handleEngineCacheInstall(true)"
-                    :disabled="cacheActionBusy || engineCache.busy || engineCache.running || !engineCache.installed">
+                <button type="button" class="btn btn-restore-all no-drag" @click="handleEngineCacheInstall(true)"
+                    :disabled="installDomainBusy || engineCache.busy || engineCache.running || !engineCache.installed">
                     {{ cacheInstallCopy.uninstall }}
                 </button>
             </div>
@@ -1694,18 +2614,25 @@ onUnmounted(() => {
     <!-- DATABASE TAB -->
     <div class="content library-content" v-show="activeTab === 'database'">
         <div class="library-section">
-            <div class="library-section-title">{{ msgs.dbSelectDriveLabel || 'Select Drive' }}</div>
+            <div class="section-header-row">
+                <div class="library-section-title">{{ msgs.dbSelectDriveLabel || 'Select Drive' }}</div>
+                <button type="button" class="btn btn-secondary btn-inline no-drag" :disabled="dbDomainBusy || drivesLoading || drivesRefreshing" @click="handleRefreshDrives">
+                    {{ msgs.refreshButton || 'Refresh' }}
+                </button>
+            </div>
             <div class="drive-grid no-drag">
                 <button
                     v-for="d in drives"
                     :key="d.letter"
+                    type="button"
                     class="drive-chip"
                     :class="{ active: selectedDrive === d.letter }"
-                    :disabled="dbBusy"
+                    :aria-pressed="selectedDrive === d.letter"
+                    :disabled="dbDomainBusy"
                     @click="handleClickDrive(d)"
                 >
                     <span class="drive-letter">{{ d.letter }}</span>
-                    <span class="drive-count">{{ d.trackCount }} tracks</span>
+                    <span class="drive-count">{{ fmtMsg(msgs.driveTracksCount || '%d tracks', d.trackCount) }}</span>
                 </button>
             </div>
         </div>
@@ -1715,13 +2642,15 @@ onUnmounted(() => {
                 <span class="info-label">{{ msgs.dbLibraryPathLabel || 'Database Path' }}</span>
                 <span class="info-value-group">
                     <span class="info-value">{{ dbPathDisplay }}</span>
-                    <span
+                    <button
+                        type="button"
                         class="folder-btn no-drag"
                         :title="msgs.dbLibraryPathLabel || 'Database Path'"
+                        :aria-label="msgs.dbLibraryPathLabel || 'Database Path'"
                         @click="openDBDir"
                     >
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                    </span>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    </button>
                 </span>
             </div>
         </div>
@@ -1739,9 +2668,9 @@ onUnmounted(() => {
                     type="text"
                     v-model="backupNote"
                     :placeholder="msgs.dbBackupNotePlaceholder || 'Optional: enter a note'"
-                    :disabled="dbBusy"
+                    :disabled="dbDomainBusy"
                 />
-                <button class="btn btn-primary no-drag" @click="handleBackup" :disabled="dbBusy">
+                <button type="button" class="btn btn-primary no-drag" @click="handleBackup" :disabled="dbDomainBusy">
                     <span v-if="dbBusy" class="loading-spinner"></span>
                     {{ dbBusy ? (msgs.dbBackingUp || 'Backing up...') : (msgs.dbBackupButton || 'Backup') }}
                 </button>
@@ -1749,7 +2678,7 @@ onUnmounted(() => {
 
             <div class="library-section">
                 <div class="library-section-title">{{ msgs.dbRestoreButton || 'Restore' }}</div>
-                <select class="text-input no-drag" v-model="selectedBackup" :disabled="dbBusy || backups.length === 0">
+                <select class="text-input no-drag" v-model="selectedBackup" :disabled="dbDomainBusy || backups.length === 0">
                     <option value="" disabled>{{ msgs.dbRestoreSelectDate || 'Select date to restore' }}</option>
                     <option v-for="b in backups" :key="b.filename" :value="b.filename">
                         {{ b.date }}{{ b.note ? ' — ' + b.note : '' }}
@@ -1757,9 +2686,10 @@ onUnmounted(() => {
                 </select>
                 <div v-if="backups.length === 0" class="library-stats">{{ msgs.dbNoBackups || 'No Backups' }}</div>
                 <button
+                    type="button"
                     class="btn btn-restore-all no-drag"
                     @click="handleRestoreDB"
-                    :disabled="dbBusy || !selectedBackup"
+                    :disabled="dbDomainBusy || !selectedBackup"
                 >
                     {{ dbBusy ? (msgs.dbRestoring || 'Restoring...') : (msgs.dbRestoreButton || 'Restore') }}
                 </button>
@@ -1767,45 +2697,52 @@ onUnmounted(() => {
 
             <div class="library-section">
                 <div class="library-section-title">{{ msgs.dbOptimizeButton || 'Optimize' }}</div>
-                <button class="btn btn-secondary no-drag" @click="handleOptimize" :disabled="dbBusy">
+                <button type="button" class="btn btn-secondary no-drag" @click="handleOptimize" :disabled="dbDomainBusy">
                     <span v-if="dbBusy" class="loading-spinner"></span>
                     {{ dbBusy ? (msgs.dbOptimizing || 'Optimizing...') : (msgs.dbOptimizeButton || 'Optimize') }}
                 </button>
             </div>
 
             <div class="library-section">
-                <div class="library-section-title">{{ msgs.dbRepairButton || 'Repair Database' }}</div>
-                <button class="btn btn-secondary no-drag" @click="handleRepair" :disabled="dbBusy">
+                <div class="library-section-title">{{ msgs.dbRepairButton || 'Repair' }}</div>
+                <button type="button" class="btn btn-secondary no-drag" @click="handleRepair" :disabled="dbDomainBusy">
                     <span v-if="dbBusy" class="loading-spinner"></span>
-                    {{ dbBusy ? (msgs.dbRepairing || 'Repairing...') : (msgs.dbRepairButton || 'Repair Database') }}
+                    {{ dbBusy ? (msgs.dbRepairing || 'Repairing...') : (msgs.dbRepairButton || 'Repair') }}
                 </button>
             </div>
 
             <!-- Playlist Viewer -->
             <div class="library-section" style="margin-top: 12px;">
-                <div class="library-section-title">{{ msgs.tabPlaylist || 'Playlist' }}</div>
-                <div v-if="playlists.length === 0 && !playlistLoading" class="library-stats">{{ msgs.dbNoneFound || 'No playlists found' }}</div>
-                <div v-if="playlistLoading && !selectedPlaylist" class="library-stats">Loading...</div>
+                <div class="library-section-title">{{ msgs.tabPlaylist || 'Playlists' }}</div>
+                <div v-if="playlists.length === 0 && !playlistLoading" class="library-stats">{{ msgs.dbNoneFound || 'Not Found' }}</div>
+                <div v-if="playlistLoading && !selectedPlaylist" class="library-stats">{{ msgs.loadingLabel || 'Loading...' }}</div>
                 <div v-if="playlists.length > 0" class="playlist-chips">
-                    <span
+                    <button
                         v-for="pl in playlists"
                         :key="pl.id"
+                        type="button"
                         class="playlist-chip no-drag"
                         :class="{ active: selectedPlaylist && selectedPlaylist.id === pl.id }"
+                        :aria-pressed="Boolean(selectedPlaylist && selectedPlaylist.id === pl.id)"
+                        :disabled="dbDomainBusy"
                         @click="handleSelectPlaylist(pl)"
                     >
                         {{ pl.title }} <span class="playlist-chip-count">{{ pl.count }}</span>
-                    </span>
+                    </button>
                 </div>
             </div>
 
             <div v-if="selectedPlaylist && playlistTracks.length > 0" class="library-section" style="margin-top: 4px;">
-                <div class="playlist-track-list">
-                    <div v-for="(t, i) in playlistTracks" :key="t.id"
-                        class="playlist-track-row no-drag"
+                <div class="playlist-track-list" @scroll.passive="handlePlaylistScroll">
+                    <button
+                        v-for="(t, i) in visiblePlaylistTracks"
+                        :key="`${t.id}-${i}`"
+                        type="button"
+                        class="playlist-track-row playlist-track-btn no-drag"
                         :class="{ 'track-editing': editingTrack && editingTrack.id === t.id }"
-                        :style="t.path ? 'cursor:pointer;' : ''"
-                        @click="t.path && handleEditTrackFromPlaylist(t)">
+                        :disabled="!t.path || audioDomainBusy"
+                        @click="t.path && handleEditTrackFromPlaylist(t)"
+                    >
                         <span class="playlist-track-num">{{ i + 1 }}</span>
                         <div class="playlist-track-info">
                             <div class="playlist-track-title">{{ t.title || t.filename }}</div>
@@ -1814,38 +2751,44 @@ onUnmounted(() => {
                         <span class="playlist-track-bpm" v-if="t.bpm">{{ Math.round(t.bpm) }}</span>
                         <span class="playlist-track-bpm" v-if="t.camelot" style="color:var(--accent);font-size:10px;">{{ t.camelot }}</span>
                         <span class="playlist-track-time">{{ formatTime(t.length) }}</span>
-                    </div>
+                    </button>
+                    <button
+                        v-if="playlistTracks.length > visiblePlaylistTracks.length"
+                        type="button"
+                        class="btn btn-secondary list-load-more-btn no-drag"
+                        @click="playlistVisibleCount += LIST_PAGE_SIZE"
+                    >
+                        {{ uiText.loadMore }} ({{ playlistTracks.length - visiblePlaylistTracks.length }})
+                    </button>
                 </div>
             </div>
-
-            <!-- 点击曲目将跳转到音频文件的 ID3 编辑器 -->
         </template>
 
         <!-- Library Stats -->
         <div class="library-section" style="margin-top:12px;" v-if="dbDetected">
             <div class="library-section-title">{{ msgs.libraryStatsTitle || 'Library Stats' }}</div>
-            <button class="btn btn-secondary no-drag" @click="handleLibraryStats" :disabled="libraryStatsBusy">
+            <button type="button" class="btn btn-secondary no-drag" @click="handleLibraryStats" :disabled="dbDomainBusy">
                 <span v-if="libraryStatsBusy" class="loading-spinner"></span>
                 {{ libraryStatsBusy ? (msgs.libraryStatsBusy || 'Analyzing...') : (msgs.libraryStatsButton || 'Show Stats') }}
             </button>
             <template v-if="libraryStats">
                 <div class="info-card" style="margin-top:8px;">
-                    <div class="info-row"><span class="info-label">{{ msgs.totalTracksLabel || '曲目总数' }}</span><span class="info-value">{{ libraryStats.totalTracks }}</span></div>
-                    <div class="info-row"><span class="info-label">{{ msgs.totalDurationLabel || '总时长' }}</span><span class="info-value">{{ formatDuration(libraryStats.totalDuration) }}</span></div>
-                    <div class="info-row"><span class="info-label">{{ msgs.librarySizeLabel || '占用空间' }}</span><span class="info-value">{{ formatBytes(libraryStats.totalFileBytes) }}</span></div>
-                    <div class="info-row"><span class="info-label">{{ msgs.analyzedLabel || '已分析' }}</span><span class="info-value">{{ libraryStats.analyzedTracks }}<span class="muted" style="font-size:11px;"> / {{ libraryStats.totalTracks }}</span></span></div>
+                    <div class="info-row"><span class="info-label">{{ msgs.totalTracksLabel || 'Total Tracks' }}</span><span class="info-value">{{ libraryStats.totalTracks }}</span></div>
+                    <div class="info-row"><span class="info-label">{{ msgs.totalDurationLabel || 'Total Duration' }}</span><span class="info-value">{{ formatDuration(libraryStats.totalDuration) }}</span></div>
+                    <div class="info-row"><span class="info-label">{{ msgs.librarySizeLabel || 'Library Size' }}</span><span class="info-value">{{ formatBytes(libraryStats.totalFileBytes) }}</span></div>
+                    <div class="info-row"><span class="info-label">{{ msgs.analyzedLabel || 'Analyzed' }}</span><span class="info-value">{{ libraryStats.analyzedTracks }}<span class="muted" style="font-size:11px;"> / {{ libraryStats.totalTracks }}</span></span></div>
                     <div class="info-row" v-if="libraryStats.missingTracks > 0">
-                        <span class="info-label" style="color:var(--error)">{{ msgs.missingTracksTitle || '缺失文件' }}</span>
+                        <span class="info-label" style="color:var(--error)">{{ msgs.missingTracksTitle || 'Missing Tracks' }}</span>
                         <span class="info-value" style="color:var(--error)">{{ libraryStats.missingTracks }}</span>
                     </div>
-                    <div class="info-row"><span class="info-label">{{ msgs.playHistoryNeverPlayed || '从未播放' }}</span><span class="info-value">{{ libraryStats.neverPlayed }}</span></div>
+                    <div class="info-row"><span class="info-label">{{ msgs.playHistoryNeverPlayed || 'Never Played' }}</span><span class="info-value">{{ libraryStats.neverPlayed }}</span></div>
                 </div>
-                <div v-if="libraryStats.topGenres.length > 0" class="info-card" style="margin-top:6px;">
+                <div v-if="libraryStats.topGenres && libraryStats.topGenres.length > 0" class="info-card" style="margin-top:6px;">
                     <div class="info-row" v-for="g in libraryStats.topGenres.slice(0,5)" :key="g.key">
                         <span class="info-label">{{ g.key }}</span><span class="info-value muted">{{ g.count }}</span>
                     </div>
                 </div>
-                <div v-if="libraryStats.fileTypes.length > 0" class="info-card" style="margin-top:6px;">
+                <div v-if="libraryStats.fileTypes && libraryStats.fileTypes.length > 0" class="info-card" style="margin-top:6px;">
                     <div class="info-row" v-for="f in libraryStats.fileTypes" :key="f.key">
                         <span class="info-label">{{ f.key }}</span><span class="info-value muted">{{ f.count }}</span>
                     </div>
@@ -1856,34 +2799,46 @@ onUnmounted(() => {
         <!-- Missing Tracks -->
         <div class="library-section" style="margin-top:12px;" v-if="dbDetected">
             <div class="library-section-title" style="color:var(--error)">{{ msgs.missingTracksTitle || 'Missing Tracks' }}</div>
-            <div class="library-stats">{{ msgs.missingTracksDesc || '扫描文件路径已失效的曲目' }}</div>
-            <button class="btn btn-primary no-drag" @click="handleScanMissing" :disabled="missingBusy">
+            <div class="library-stats">{{ msgs.missingTracksDesc || 'Scan for tracks whose file path is no longer valid' }}</div>
+            <button type="button" class="btn btn-primary no-drag" @click="handleScanMissing" :disabled="dbDomainBusy">
                 <span v-if="missingBusy" class="loading-spinner"></span>
                 {{ missingBusy ? (msgs.missingTracksScanning || 'Scanning...') : (msgs.missingTracksScan || 'Scan Missing Files') }}
             </button>
             <template v-if="missingScanned">
                 <div v-if="missingTracks.length === 0" class="status-card status-success" style="margin-top:8px;">
-                    <div class="status-text"><div class="status-detail">{{ msgs.missingTracksNone || 'No missing tracks ✓' }}</div></div>
+                    <div class="status-text"><div class="status-detail">{{ msgs.missingTracksNone || 'All files accessible ✓' }}</div></div>
                 </div>
                 <template v-else>
-                    <div class="library-section-title" style="margin-top:8px;color:var(--error)">{{ missingTracks.length }} {{ msgs.missingTracksTitle || '条缺失' }}</div>
+                    <div class="library-section-title" style="margin-top:8px;color:var(--error)">{{ missingTracks.length }} {{ msgs.missingTracksTitle || 'Missing Tracks' }}</div>
                     <div class="drive-select-row" style="margin-bottom:6px;">
-                        <button class="btn btn-secondary no-drag" style="flex:1;font-size:11px;" @click="toggleAllMissing" :disabled="missingBusy">
-                            {{ missingSelected.length === missingTracks.length ? (msgs.missingTracksDeselectAll || 'Deselect All') : (msgs.missingTracksSelectAll || 'Select All') }}
+                        <button type="button" class="btn btn-secondary no-drag" style="flex:1;font-size:11px;" @click="toggleAllMissing" :disabled="dbDomainBusy">
+                            {{ missingSelected.size === missingTracks.length ? (msgs.missingTracksDeselectAll || 'Deselect All') : (msgs.missingTracksSelectAll || 'Select All') }}
                         </button>
-                        <button class="btn btn-restore-all no-drag" style="flex:1;font-size:11px;" @click="handleRemoveMissing" :disabled="missingBusy || missingSelected.length === 0">
-                            {{ msgs.missingTracksRemove || 'Remove' }} {{ missingSelected.length > 0 ? '(' + missingSelected.length + ')' : '' }}
+                        <button type="button" class="btn btn-restore-all no-drag" style="flex:1;font-size:11px;" @click="handleRemoveMissing" :disabled="dbDomainBusy || missingSelected.size === 0">
+                            {{ msgs.missingTracksRemove || 'Remove from Database' }} {{ missingSelected.size > 0 ? '(' + missingSelected.size + ')' : '' }}
                         </button>
                     </div>
-                    <div class="playlist-track-list" style="max-height:200px;overflow-y:auto;">
-                        <div v-for="t in missingTracks" :key="t.id" class="playlist-track-row no-drag" @click="toggleMissingTrack(t.id)"
-                            :style="missingSelected.includes(t.id) ? 'background:rgba(255,80,80,0.1);' : ''">
-                            <input type="checkbox" :checked="missingSelected.includes(t.id)" @click.stop="toggleMissingTrack(t.id)" style="flex-shrink:0;" />
+                    <div class="playlist-track-list" style="max-height:200px;overflow-y:auto;" @scroll.passive="handleMissingScroll">
+                        <label
+                            v-for="(t, i) in visibleMissingTracks"
+                            :key="`${t.id}-${i}`"
+                            class="playlist-track-row missing-track-row no-drag"
+                            :class="{ selected: missingSelected.has(t.id) }"
+                        >
+                            <input type="checkbox" :checked="missingSelected.has(t.id)" :disabled="dbDomainBusy" @change="toggleMissingTrack(t.id)" />
                             <div class="playlist-track-info">
                                 <div class="playlist-track-title" style="color:var(--error)">{{ t.title || t.filename }}</div>
                                 <div class="playlist-track-artist">{{ t.artist }}</div>
                             </div>
-                        </div>
+                        </label>
+                        <button
+                            v-if="missingTracks.length > visibleMissingTracks.length"
+                            type="button"
+                            class="btn btn-secondary list-load-more-btn no-drag"
+                            @click="missingVisibleCount += LIST_PAGE_SIZE"
+                        >
+                            {{ uiText.loadMore }} ({{ missingTracks.length - visibleMissingTracks.length }})
+                        </button>
                     </div>
                 </template>
             </template>
@@ -1891,46 +2846,46 @@ onUnmounted(() => {
 
         <!-- Play Stats -->
         <div class="library-section" style="margin-top:12px;" v-if="dbDetected">
-            <div class="library-section-title">{{ msgs.playHistoryTitle || '播放历史' }}</div>
-            <button class="btn btn-secondary no-drag" @click="handlePlayStats" :disabled="playStatsBusy">
+            <div class="library-section-title">{{ msgs.playHistoryTitle || 'Play History' }}</div>
+            <button type="button" class="btn btn-secondary no-drag" @click="handlePlayStats" :disabled="dbDomainBusy">
                 <span v-if="playStatsBusy" class="loading-spinner"></span>
-                {{ playStatsBusy ? (msgs.playHistoryLoading || '加载中...') : (msgs.playHistoryLoad || '加载统计') }}
+                {{ playStatsBusy ? (msgs.playHistoryLoading || 'Loading...') : (msgs.playHistoryLoad || 'Load Stats') }}
             </button>
             <template v-if="playStats">
                 <div class="playlist-chips" style="margin-top:8px;">
-                    <span class="playlist-chip no-drag" :class="{ active: playStatsTab === 'most' }" @click="playStatsTab = 'most'">{{ msgs.playHistoryMostPlayed || '已播放' }}</span>
-                    <span class="playlist-chip no-drag" :class="{ active: playStatsTab === 'recent' }" @click="playStatsTab = 'recent'">{{ msgs.playHistoryRecent || '最近播放' }}</span>
-                    <span class="playlist-chip no-drag" :class="{ active: playStatsTab === 'never' }" @click="playStatsTab = 'never'">{{ msgs.playHistoryNeverPlayed || '从未播放' }}</span>
+                    <button type="button" class="playlist-chip no-drag" :class="{ active: playStatsTab === 'most' }" :aria-pressed="playStatsTab === 'most'" @click="playStatsTab = 'most'">{{ msgs.playHistoryMostPlayed || 'Most Played' }}</button>
+                    <button type="button" class="playlist-chip no-drag" :class="{ active: playStatsTab === 'recent' }" :aria-pressed="playStatsTab === 'recent'" @click="playStatsTab = 'recent'">{{ msgs.playHistoryRecent || 'Recently Played' }}</button>
+                    <button type="button" class="playlist-chip no-drag" :class="{ active: playStatsTab === 'never' }" :aria-pressed="playStatsTab === 'never'" @click="playStatsTab = 'never'">{{ msgs.playHistoryNeverPlayed || 'Never Played' }}</button>
                 </div>
 
                 <!-- Played tracks (sorted by recency — Engine DJ has no per-track play count) -->
                 <div v-if="playStatsTab === 'most'" class="playlist-track-list" style="max-height:220px;overflow-y:auto;margin-top:4px;">
-                    <div v-if="playStats.mostPlayed.length === 0" class="library-stats">{{ msgs.dbNoneFound || '暂无数据' }}</div>
-                    <div v-for="t in playStats.mostPlayed" :key="t.id" class="playlist-track-row">
+                    <div v-if="!playStats.mostPlayed || playStats.mostPlayed.length === 0" class="library-stats">{{ msgs.dbNoneFound || 'Not Found' }}</div>
+                    <div v-for="(t, i) in playStats.mostPlayed" :key="`${t.id}-${i}`" class="playlist-track-row">
                         <div class="playlist-track-info">
                             <div class="playlist-track-title">{{ t.title || '—' }}</div>
                             <div class="playlist-track-artist">{{ t.artist }}</div>
                         </div>
-                        <span class="playlist-track-time" style="font-size:10px;">{{ t.lastPlayed.slice(0,10) }}</span>
+                        <span class="playlist-track-time" style="font-size:10px;">{{ (t.lastPlayed || '').slice(0,10) }}</span>
                     </div>
                 </div>
 
                 <!-- Recently Played: list -->
                 <div v-if="playStatsTab === 'recent'" class="playlist-track-list" style="max-height:220px;overflow-y:auto;margin-top:4px;">
-                    <div v-if="playStats.recentPlayed.length === 0" class="library-stats">{{ msgs.dbNoneFound || '暂无数据' }}</div>
-                    <div v-for="t in playStats.recentPlayed" :key="t.id" class="playlist-track-row">
+                    <div v-if="!playStats.recentPlayed || playStats.recentPlayed.length === 0" class="library-stats">{{ msgs.dbNoneFound || 'Not Found' }}</div>
+                    <div v-for="(t, i) in playStats.recentPlayed" :key="`${t.id}-${i}`" class="playlist-track-row">
                         <div class="playlist-track-info">
                             <div class="playlist-track-title">{{ t.title }}</div>
                             <div class="playlist-track-artist">{{ t.artist }}</div>
                         </div>
-                        <span class="playlist-track-time" style="font-size:10px;">{{ t.lastPlayed.slice(0,10) }}</span>
+                        <span class="playlist-track-time" style="font-size:10px;">{{ (t.lastPlayed || '').slice(0,10) }}</span>
                     </div>
                 </div>
 
                 <!-- Never Played: list -->
                 <div v-if="playStatsTab === 'never'" class="playlist-track-list" style="max-height:220px;overflow-y:auto;margin-top:4px;">
-                    <div v-if="playStats.neverPlayed.length === 0" class="library-stats">{{ msgs.dbNoneFound || '暂无数据' }}</div>
-                    <div v-for="t in playStats.neverPlayed" :key="t.id" class="playlist-track-row">
+                    <div v-if="!playStats.neverPlayed || playStats.neverPlayed.length === 0" class="library-stats">{{ msgs.dbNoneFound || 'Not Found' }}</div>
+                    <div v-for="(t, i) in playStats.neverPlayed" :key="`${t.id}-${i}`" class="playlist-track-row">
                         <div class="playlist-track-info">
                             <div class="playlist-track-title">{{ t.title }}</div>
                             <div class="playlist-track-artist">{{ t.artist }}</div>
@@ -1947,59 +2902,74 @@ onUnmounted(() => {
         <section class="tool-panel panel-wide">
         <!-- ID3 Editor -->
         <div class="library-section" style="margin-top: 12px;">
-            <div class="library-section-title">{{ msgs.id3EditorTitle || 'ID3 标签编辑' }}</div>
+            <div class="library-section-title">{{ msgs.id3EditorTitle || 'ID3 Tag Editor' }}</div>
 
-            <!-- Drop zone / file picker -->
-            <div class="id3-drop-zone no-drag"
+            <!-- Drop zone / file picker (uses Wails native OnFileDrop + --wails-drop-target: drop) -->
+            <button
+                type="button"
+                class="id3-drop-zone no-drag"
                 :class="{ 'drop-active': id3DragOver }"
+                :disabled="audioDomainBusy"
                 @click="handleID3Pick"
-                @dragover.prevent="id3DragOver = true"
+                @dragover.prevent="handleID3DragOver"
                 @dragleave="id3DragOver = false"
-                @drop.prevent="handleID3FileDrop">
+                @drop.prevent="id3DragOver = false"
+            >
                 <span v-if="id3File" class="id3-drop-filename">{{ id3FileName }}</span>
-                <span v-else class="id3-drop-hint">{{ msgs.id3DropZoneHint || '拖入音频文件，或点击选择' }}</span>
-            </div>
+                <span v-else class="id3-drop-hint">{{ msgs.id3DropZoneHint || 'Drop audio file here, or click to select' }}</span>
+            </button>
 
             <!-- Hint if loaded from playlist -->
             <div v-if="editingTrack" class="library-stats" style="margin-top:4px;font-size:11px;">
                 {{ editingTrack.artist ? editingTrack.artist + ' — ' : '' }}{{ editingTrack.title || editingTrack.filename }}
-                <span style="margin-left:8px;cursor:pointer;color:var(--text-secondary);" @click="editingTrack=null;id3File=''" class="no-drag">✕</span>
+                <button
+                    type="button"
+                    class="id3-clear-btn no-drag"
+                    :disabled="audioDomainBusy"
+                    :aria-label="msgs.cancelButton || 'Cancel'"
+                    @click="clearID3Selection"
+                >✕</button>
             </div>
         </div>
 
         <template v-if="id3File">
             <div class="info-card">
                 <div class="id3-cover-row">
-                    <img v-if="id3Cover" :src="id3Cover" class="id3-cover-img" />
-                    <div v-else class="id3-cover-placeholder">{{ msgs.noCoverLabel || '无封面' }}</div>
+                    <img
+                        v-if="id3Cover"
+                        :src="id3Cover"
+                        :alt="id3Title ? `${id3Title} cover art` : (id3FileName || 'Album cover art')"
+                        class="id3-cover-img"
+                    />
+                    <div v-else class="id3-cover-placeholder">{{ msgs.noCoverLabel || 'No Cover' }}</div>
                     <div class="id3-cover-actions">
-                        <button class="btn btn-secondary no-drag id3-cover-btn" @click="handleID3SetCover" :disabled="id3Busy">{{ msgs.changeCoverLabel || '更换' }}</button>
-                        <button class="btn btn-secondary no-drag id3-cover-btn" @click="handleID3ClearCover" :disabled="id3Busy || !id3Cover">{{ msgs.removeCoverLabel || '删除' }}</button>
+                        <button type="button" class="btn btn-secondary no-drag id3-cover-btn" @click="handleID3SetCover" :disabled="audioDomainBusy">{{ msgs.changeCoverLabel || 'Change' }}</button>
+                        <button type="button" class="btn btn-secondary no-drag id3-cover-btn" @click="handleID3ClearCover" :disabled="audioDomainBusy || !id3Cover">{{ msgs.removeCoverLabel || 'Remove' }}</button>
                     </div>
                 </div>
             </div>
             <div class="library-section">
-                <input class="text-input no-drag" v-model="id3Title" :placeholder="msgs.id3TitlePlaceholder || '标题'" :disabled="id3Busy" />
-                <input class="text-input no-drag" v-model="id3Artist" :placeholder="msgs.id3ArtistPlaceholder || '艺术家'" :disabled="id3Busy" />
-                <input class="text-input no-drag" v-model="id3Album" :placeholder="msgs.id3AlbumPlaceholder || '专辑'" :disabled="id3Busy" />
+                <input class="text-input no-drag" v-model="id3Title" :placeholder="msgs.id3TitlePlaceholder || 'Title'" :disabled="audioDomainBusy" />
+                <input class="text-input no-drag" v-model="id3Artist" :placeholder="msgs.id3ArtistPlaceholder || 'Artist'" :disabled="audioDomainBusy" />
+                <input class="text-input no-drag" v-model="id3Album" :placeholder="msgs.id3AlbumPlaceholder || 'Album'" :disabled="audioDomainBusy" />
                 <div class="drive-select-row">
-                    <input class="text-input no-drag" v-model="id3Year" :placeholder="msgs.id3YearPlaceholder || '年份'" :disabled="id3Busy" style="flex:1" />
-                    <input class="text-input no-drag" v-model="id3Genre" :placeholder="msgs.id3GenrePlaceholder || '风格'" :disabled="id3Busy" style="flex:1" />
+                    <input class="text-input no-drag" v-model="id3Year" :placeholder="msgs.id3YearPlaceholder || 'Year'" :disabled="audioDomainBusy" style="flex:1" />
+                    <input class="text-input no-drag" v-model="id3Genre" :placeholder="msgs.id3GenrePlaceholder || 'Genre'" :disabled="audioDomainBusy" style="flex:1" />
                 </div>
                 <div class="drive-select-row">
-                    <button class="btn btn-primary no-drag" style="flex:1" @click="handleID3Save" :disabled="id3Busy">{{ msgs.id3SaveButton || '保存' }}</button>
-                    <button class="btn btn-restore-all no-drag" style="flex:1" @click="handleID3ClearAll" :disabled="id3Busy">{{ msgs.id3ClearAllButton || '清除全部' }}</button>
+                    <button type="button" class="btn btn-primary no-drag" style="flex:1" @click="handleID3Save" :disabled="audioDomainBusy">{{ msgs.id3SaveButton || 'Save' }}</button>
+                    <button type="button" class="btn btn-restore-all no-drag" style="flex:1" @click="handleID3ClearAll" :disabled="audioDomainBusy">{{ msgs.id3ClearAllButton || 'Clear All' }}</button>
                 </div>
             </div>
         </template>
         </section>
         <section class="tool-panel" v-if="experimentalEnabled">
         <!-- BPM / Key Write-back (experimental) -->
-        <div class="library-section" style="margin-top: 12px;" v-if="experimentalEnabled">
-            <div class="library-section-title">{{ msgs.bpmKeySyncTitle || 'BPM / Key → ID3 Sync' }}</div>
-            <div class="library-stats">{{ msgs.bpmKeySyncDesc || '将 Engine DJ 分析出的 BPM 和调号写回音频文件标签（TBPM / TKEY）' }}</div>
-            <button class="btn btn-secondary no-drag" @click="handleLoadSyncPreview" :disabled="syncBusy">
-                {{ syncPreviewLoaded ? syncPreviewTracks.length + ' ' + (msgs.bpmKeySyncReady || 'tracks ready') : (msgs.bpmKeySyncLoad || 'Load Tracks') }}
+        <div class="library-section" style="margin-top: 12px;">
+            <div class="library-section-title">{{ msgs.bpmKeySyncTitle || 'BPM / Key Write-back' }}</div>
+            <div class="library-stats">{{ msgs.bpmKeySyncDesc || "Write Engine DJ's analyzed BPM and key back to audio file tags (TBPM / TKEY)" }}</div>
+            <button type="button" class="btn btn-secondary no-drag" @click="handleLoadSyncPreview" :disabled="dbDomainBusy || audioDomainBusy || !dbDetected">
+                {{ syncPreviewLoaded ? syncPreviewTracks.length + ' ' + (msgs.bpmKeySyncReady || 'tracks ready') : (msgs.syncPreviewButton || msgs.bpmKeySyncLoad || 'Preview Tracks') }}
             </button>
             <template v-if="syncPreviewLoaded">
                 <div class="info-card" style="margin-top:6px;" v-if="syncPreviewTracks.length > 0">
@@ -2008,12 +2978,13 @@ onUnmounted(() => {
                         <span class="info-value" style="color:var(--text-secondary);font-size:11px;">{{ t.bpm > 0 ? Math.round(t.bpm) + ' BPM' : '' }}{{ t.camelot ? ' · ' + t.camelot : '' }}</span>
                     </div>
                     <div v-if="syncPreviewTracks.length > 5" class="info-row">
-                        <span class="info-label muted">… {{ msgs.andMoreLabel || '及其他' }} {{ syncPreviewTracks.length - 5 }} {{ msgs.tracksUnit || '首' }}</span>
+                        <span class="info-label muted">… {{ msgs.andMoreLabel || 'and' }} {{ syncPreviewTracks.length - 5 }} {{ msgs.tracksUnit || 'more' }}</span>
                     </div>
                 </div>
                 <button v-if="syncPreviewTracks.length > 0"
+                    type="button"
                     class="btn btn-primary no-drag" style="margin-top:6px;"
-                    @click="handleSyncBPMKey" :disabled="syncBusy">
+                    @click="handleSyncBPMKey" :disabled="dbDomainBusy || audioDomainBusy">
                     <span v-if="syncBusy" class="loading-spinner"></span>
                     {{ syncBusy ? (msgs.bpmKeySyncWriting || 'Writing...') : (msgs.bpmKeySyncWrite || 'Write Tags') + ' (' + syncPreviewTracks.length + ')' }}
                 </button>
@@ -2021,7 +2992,7 @@ onUnmounted(() => {
             <template v-if="syncResult">
                 <div class="status-card" :class="syncResult.failed > 0 ? 'status-warning' : 'status-success'" style="margin-top:8px;">
                     <div class="status-text">
-                        <div class="status-detail">✓ {{ syncResult.success }} {{ msgs.bpmKeySyncWrite || '写回' }}{{ syncResult.failed > 0 ? '   ✗ ' + syncResult.failed + ' ' + (msgs.failedLabel || '失败') : '' }}</div>
+                        <div class="status-detail">✓ {{ syncResult.success }} {{ msgs.bpmKeySyncWrite || 'Write Tags' }}{{ syncResult.failed > 0 ? '   ✗ ' + syncResult.failed + ' ' + (msgs.failedLabel || 'failed') : '' }}</div>
                     </div>
                 </div>
             </template>
@@ -2030,7 +3001,7 @@ onUnmounted(() => {
         <section class="tool-panel">
         <!-- Cover Art Compression -->
         <div class="library-section" style="margin-top: 12px;">
-            <div class="library-section-title">{{ msgs.coverCompressTitle || 'Cover Art Compression' }}</div>
+            <div class="library-section-title">{{ msgs.coverCompressTitle || 'Cover Compression' }}</div>
 
             <!-- Tips -->
             <div class="library-stats" style="border-left:3px solid var(--warning);padding-left:10px;margin-bottom:10px;">
@@ -2039,16 +3010,16 @@ onUnmounted(() => {
 
             <!-- Scope selector -->
             <select class="text-input no-drag" v-model="coverCompressPlaylistId"
-                :disabled="coverCompressBusy" style="margin-bottom:8px;">
-                <option :value="-1">{{ msgs.coverCompressAllLibrary || '全部曲库' }}</option>
+                :disabled="dbDomainBusy || audioDomainBusy || !dbDetected" style="margin-bottom:8px;">
+                <option :value="-1">{{ msgs.coverCompressAllLibrary || 'Entire Library' }}</option>
                 <option v-for="pl in playlists" :key="pl.id" :value="pl.id">
                     {{ pl.title }} ({{ pl.count }})
                 </option>
             </select>
 
-            <button class="btn btn-primary no-drag" @click="handleCompressCovers" :disabled="coverCompressBusy">
+            <button type="button" class="btn btn-primary no-drag" @click="handleCompressCovers" :disabled="dbDomainBusy || audioDomainBusy || !dbDetected">
                 <span v-if="coverCompressBusy" class="loading-spinner"></span>
-                {{ coverCompressBusy ? (msgs.coverCompressCompressing || 'Compressing...') : (msgs.coverCompressButton || 'Compress Covers ≤ 1 MB') }}
+                {{ coverCompressBusy ? (msgs.coverCompressCompressing || 'Compressing...') : (msgs.coverCompressButton || 'Compress Covers to ≤1 MB') }}
             </button>
 
             <!-- Result -->
@@ -2058,15 +3029,15 @@ onUnmounted(() => {
                     style="margin-top:8px;">
                     <div class="status-text">
                         <div class="status-detail">
-                            ✓ {{ coverCompressResult.compressed }} {{ msgs.coverCompressTitle || '已压缩' }}
+                            ✓ {{ coverCompressResult.compressed }} {{ msgs.coverCompressedLabel || 'compressed' }}
                             <span v-if="coverCompressResult.savedBytes > 0" style="margin-left:6px;color:var(--accent)">
-                                ({{ msgs.savedLabel || '节省' }} {{ coverCompressResult.savedBytes > 1048576
+                                ({{ msgs.savedLabel || 'saved' }} {{ coverCompressResult.savedBytes >= 1048576
                                     ? (coverCompressResult.savedBytes/1048576).toFixed(1)+' MB'
                                     : Math.round(coverCompressResult.savedBytes/1024)+' KB' }})
                             </span>
-                            · {{ coverCompressResult.skipped }} {{ msgs.skippedLabel || '已跳过' }}
+                            · {{ coverCompressResult.skipped }} {{ msgs.skippedLabel || 'skipped' }}
                             <span v-if="coverCompressResult.failed > 0" style="color:var(--error);margin-left:4px;">
-                                · ✗ {{ coverCompressResult.failed }} {{ msgs.failedLabel || '失败' }}
+                                · ✗ {{ coverCompressResult.failed }} {{ msgs.failedLabel || 'failed' }}
                             </span>
                         </div>
                     </div>
@@ -2076,55 +3047,65 @@ onUnmounted(() => {
         </section>
         <section class="tool-panel panel-wide" v-if="experimentalEnabled">
         <!-- Anti-piracy (visible only when experimental features enabled) -->
-        <template v-if="experimentalEnabled">
-            <div class="library-section" style="margin-top: 12px; border: 1px dashed var(--warning); border-radius: var(--radius-sm); padding: 12px;">
-                <div class="library-section-title" style="color: var(--warning);">防偷歌模式</div>
-                <div class="library-stats" style="margin-bottom:8px;">对所选范围内的音频文件批量操作 ID3 标签，操作前自动备份</div>
-
-                <!-- Scope selector -->
-                <div class="playlist-chips" style="margin-bottom:8px;">
-                    <span class="playlist-chip no-drag" :class="{ active: apScope === 'file' }" @click="apScope = 'file'">单个文件</span>
-                    <span class="playlist-chip no-drag" :class="{ active: apScope === 'folder' }" @click="apScope = 'folder'">文件夹</span>
-                    <span class="playlist-chip no-drag" :class="{ active: apScope === 'playlist' }" @click="apScope = 'playlist'">Playlist</span>
-                </div>
-
-                <!-- File picker -->
-                <button v-if="apScope === 'file'" class="btn btn-secondary no-drag" @click="handlePickApFile" :disabled="apBusy">
-                    {{ apFile ? apFile.split(/[/\\]/).pop() : '选择单个音频文件' }}
-                </button>
-
-                <!-- Folder picker -->
-                <button v-if="apScope === 'folder'" class="btn btn-secondary no-drag" @click="handlePickApDir" :disabled="apBusy">
-                    {{ apDir || '选择音乐目录' }}
-                </button>
-
-                <!-- Playlist selector -->
-                <select v-if="apScope === 'playlist'" class="text-input no-drag"
-                    v-model="apPlaylistId" :disabled="apBusy" style="margin-bottom:4px;">
-                    <option :value="-1" disabled>选择播放列表</option>
-                    <option v-for="pl in playlists" :key="pl.id" :value="pl.id">
-                        {{ pl.title }} ({{ pl.count }})
-                    </option>
-                </select>
-
-                <!-- Action buttons -->
-                <template v-if="apIsReady()">
-                    <div class="drive-select-row" style="margin-top: 8px;">
-                        <button class="btn btn-restore-all no-drag" style="flex:1" @click="handleAntiPiracyV1" :disabled="apBusy">
-                            <span v-if="apBusy" class="loading-spinner"></span>
-                            v1 清除标签
-                        </button>
-                        <button class="btn btn-restore-all no-drag" style="flex:1" @click="handleAntiPiracyV2" :disabled="apBusy">
-                            <span v-if="apBusy" class="loading-spinner"></span>
-                            v2 打乱标签
-                        </button>
-                    </div>
-                    <button class="btn btn-secondary no-drag" style="margin-top: 6px;width:100%;" @click="handleAntiPiracyRestore" :disabled="apBusy">
-                        恢复备份
-                    </button>
-                </template>
+        <div class="library-section" style="margin-top: 12px; border: 1px dashed var(--warning); border-radius: var(--radius-sm); padding: 12px;">
+            <div class="section-header-row">
+                <div class="library-section-title" style="color: var(--warning);">{{ msgs.antiPiracyTitle || 'Track Protection Mode' }}</div>
+                <span v-if="apIsReady()" class="ap-backup-badge" :class="{ 'has-backup': apHasBackup }">
+                    {{ apHasBackup ? (msgs.antiPiracyBackupExistsBadge || 'Backup Available') : (msgs.antiPiracyNoBackupBadge || 'No Backup') }}
+                </span>
             </div>
-        </template>
+            <div class="library-stats" style="margin-bottom:8px;">{{ msgs.antiPiracyDescription || 'Batch clear or shuffle basic metadata tags for selected audio files' }}</div>
+
+            <!-- Scope selector -->
+            <div class="playlist-chips" style="margin-bottom:8px;">
+                <button type="button" class="playlist-chip no-drag" :class="{ active: apScope === 'file' }" :aria-pressed="apScope === 'file'" :disabled="audioDomainBusy" @click="apScope = 'file'">{{ msgs.antiPiracyScopeFile || 'Single File' }}</button>
+                <button type="button" class="playlist-chip no-drag" :class="{ active: apScope === 'folder' }" :aria-pressed="apScope === 'folder'" :disabled="audioDomainBusy" @click="apScope = 'folder'">{{ msgs.antiPiracyScopeFolder || 'Folder' }}</button>
+                <button type="button" class="playlist-chip no-drag" :class="{ active: apScope === 'playlist' }" :aria-pressed="apScope === 'playlist'" :disabled="audioDomainBusy" @click="apScope = 'playlist'">{{ msgs.antiPiracyScopePlaylist || 'Playlist' }}</button>
+            </div>
+
+            <!-- File picker -->
+            <button v-if="apScope === 'file'" type="button" class="btn btn-secondary no-drag" @click="handlePickApFile" :disabled="audioDomainBusy">
+                {{ apFile ? apFile.split(/[/\\]/).pop() : (msgs.antiPiracyPickFileButton || 'Select Audio File') }}
+            </button>
+
+            <!-- Folder picker -->
+            <button v-if="apScope === 'folder'" type="button" class="btn btn-secondary no-drag" @click="handlePickApDir" :disabled="audioDomainBusy">
+                {{ apDir || (msgs.antiPiracyPickFolderButton || 'Select Music Folder') }}
+            </button>
+
+            <!-- Playlist selector -->
+            <select v-if="apScope === 'playlist'" class="text-input no-drag"
+                v-model="apPlaylistId" :disabled="audioDomainBusy" style="margin-bottom:4px;">
+                <option :value="-1" disabled>{{ msgs.antiPiracySelectPlaylistPlaceholder || 'Select Playlist' }}</option>
+                <option v-for="pl in playlists" :key="pl.id" :value="pl.id">
+                    {{ pl.title }} ({{ pl.count }})
+                </option>
+            </select>
+
+            <!-- Action buttons -->
+            <template v-if="apIsReady()">
+                <div class="drive-select-row" style="margin-top: 8px;">
+                    <button type="button" class="btn btn-restore-all no-drag" style="flex:1" @click="handleAntiPiracyV1" :disabled="audioDomainBusy">
+                        <span v-if="apBusy" class="loading-spinner"></span>
+                        {{ msgs.antiPiracyV1Button || 'v1 Clear Tags' }}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-restore-all no-drag"
+                        style="flex:1"
+                        @click="handleAntiPiracyV2"
+                        :disabled="audioDomainBusy || apScope === 'file'"
+                        :title="apScope === 'file' ? (msgs.antiPiracyNeedTwoTracksToast || '') : undefined"
+                    >
+                        <span v-if="apBusy" class="loading-spinner"></span>
+                        {{ msgs.antiPiracyV2Button || 'v2 Shuffle Tags' }}
+                    </button>
+                </div>
+                <button type="button" class="btn btn-secondary no-drag" style="margin-top: 6px;width:100%;" @click="handleAntiPiracyRestore" :disabled="audioDomainBusy">
+                    {{ msgs.antiPiracyRestoreButton || 'Restore Backup' }}
+                </button>
+            </template>
+        </div>
         </section>
     </div>
 
@@ -2133,23 +3114,30 @@ onUnmounted(() => {
         <section class="tool-panel">
         <!-- USB Unlock -->
         <div class="library-section" style="margin-top: 12px;">
-            <div class="library-section-title">{{ msgs.usbUnlockTitle || 'USB Unlock' }}</div>
+            <div class="section-header-row">
+                <div class="library-section-title">{{ msgs.usbUnlockTitle || 'USB Unlock' }}</div>
+                <button type="button" class="btn btn-secondary btn-inline no-drag" :disabled="usbDomainBusy" @click="checkUSBDrive">
+                    {{ msgs.refreshButton || 'Refresh' }}
+                </button>
+            </div>
             <div class="library-stats">
-                {{ msgs.usbUnlockDescription || 'For Engine DJ install/uninstall/update file lock issues' }}
+                {{ msgs.usbUnlockDescription || 'Scan and terminate non-Engine DJ processes locking a removable USB drive with Engine Library' }}
             </div>
             <button
+                type="button"
                 class="btn btn-primary no-drag"
                 @click="handleUSBUnlock"
-                :disabled="usbBusy || !usbDrive"
+                :disabled="usbDomainBusy || !usbDrive"
             >
                 <span v-if="usbBusy" class="loading-spinner"></span>
                 {{ usbDrive ? ((msgs.usbUnlockButton || 'Unlock') + ' ' + usbDrive) : (msgs.usbNoDevice || 'No USB with Engine Library detected') }}
             </button>
             <button
                 v-if="usbDrive"
+                type="button"
                 class="btn btn-secondary no-drag"
                 @click="handleUSBScan"
-                :disabled="usbBusy"
+                :disabled="usbDomainBusy"
             >
                 {{ msgs.usbScanButton || 'Scan blocking processes' }}
             </button>
@@ -2186,6 +3174,7 @@ onUnmounted(() => {
             <div class="drive-select-row">
                 <button
                     v-if="midi2Status === 'enabled'"
+                    type="button"
                     class="btn btn-primary no-drag"
                     style="flex:1"
                     @click="handleMIDI2Disable"
@@ -2196,6 +3185,7 @@ onUnmounted(() => {
                 </button>
                 <button
                     v-if="midi2Status === 'disabled'"
+                    type="button"
                     class="btn btn-secondary no-drag"
                     style="flex:1"
                     @click="handleMIDI2Enable"
@@ -2206,11 +3196,12 @@ onUnmounted(() => {
                 </button>
                 <button
                     v-if="midi2Status === 'unavailable'"
+                    type="button"
                     class="btn btn-secondary no-drag"
                     style="flex:1"
                     disabled
                 >
-                    Not Available
+                    {{ msgs.midi2NotAvailableButton || 'Not Available' }}
                 </button>
             </div>
         </div>
@@ -2220,11 +3211,11 @@ onUnmounted(() => {
         <div class="library-section">
             <div class="library-section-title">{{ msgs.msiCleanupTitle || 'MSI Cleanup' }}</div>
             <div class="library-stats">
-                {{ msgs.msiCleanupDescription || 'For Engine DJ install/uninstall/update residual file issues' }}
+                {{ msgs.msiCleanupDescription || 'Scan and remove orphaned MSI installation residuals' }}
             </div>
-            <button class="btn btn-primary no-drag" @click="handleScanMSI" :disabled="msiBusy">
+            <button type="button" class="btn btn-primary no-drag" @click="handleScanMSI" :disabled="installDomainBusy">
                 <span v-if="msiBusy" class="loading-spinner"></span>
-                {{ msiBusy ? (msgs.msiScanning || 'Scanning...') : (msgs.msiCleanupButton || 'Scan MSI Residuals') }}
+                {{ msiBusy ? (msgs.msiScanning || 'Scanning...') : (msgs.msiCleanupButton || 'MSI Cleanup') }}
             </button>
         </div>
 
@@ -2235,7 +3226,7 @@ onUnmounted(() => {
         </div>
 
         <div v-if="msiOrphans.length > 0" class="library-section" style="margin-top: 12px;">
-            <div class="library-section-title">{{ msgs.msiFoundOrphans ? msgs.msiFoundOrphans.replace('%d', msiOrphans.length) : `Found ${msiOrphans.length} orphans` }}</div>
+            <div class="library-section-title">{{ fmtMsg(msgs.msiFoundOrphans || '%d orphans found', msiOrphans.length) }}</div>
             <label
                 v-for="o in msiOrphans"
                 :key="o.productCode"
@@ -2245,14 +3236,15 @@ onUnmounted(() => {
                     type="checkbox"
                     :checked="msiSelected.includes(o.productCode)"
                     @change="toggleMSI(o.productCode)"
-                    :disabled="msiBusy"
+                    :disabled="installDomainBusy"
                 />
                 <span class="msi-name">{{ o.displayName || o.productCode }}</span>
             </label>
             <button
+                type="button"
                 class="btn btn-restore-all no-drag"
                 @click="handleCleanMSI"
-                :disabled="msiBusy || msiSelected.length === 0"
+                :disabled="installDomainBusy || msiSelected.length === 0"
             >
                 {{ msiBusy ? (msgs.msiCleaning || 'Cleaning...') : (msgs.msiCleanupButton || 'MSI Cleanup') }}
             </button>
@@ -2270,12 +3262,12 @@ onUnmounted(() => {
                 {{ msgs.logAnalysisDescription || 'Analyze Engine DJ log files for errors and warnings' }}
             </div>
             <div class="drive-select-row">
-                <button class="btn btn-primary no-drag" style="flex:1" @click="handleAnalyzeLogs" :disabled="logBusy">
+                <button type="button" class="btn btn-primary no-drag" style="flex:1" @click="handleAnalyzeLogs" :disabled="logBusy">
                     <span v-if="logBusy" class="loading-spinner"></span>
                     {{ logBusy ? (msgs.logAnalyzing || 'Analyzing...') : (msgs.logAnalyzeButton || 'Analyze Logs') }}
                 </button>
-                <button class="btn btn-secondary no-drag" style="flex:1" @click="handleOpenLogsDir">
-                    {{ msgs.logOpenDir || 'Open Log Folder' }}
+                <button type="button" class="btn btn-secondary no-drag" style="flex:1" @click="handleOpenLogsDir">
+                    {{ msgs.logOpenDir || 'Open Logs Folder' }}
                 </button>
             </div>
         </div>
@@ -2295,32 +3287,36 @@ onUnmounted(() => {
                     <span class="info-value">{{ logStats.latestLog }}</span>
                 </div>
                 <div class="info-row">
-                    <span class="info-label">Info</span>
+                    <span class="info-label">{{ msgs.logInfoCount || 'Info' }}</span>
                     <span class="info-value" style="color: var(--text-secondary)">{{ logStats.infoCount }}</span>
                 </div>
                 <div class="info-row">
-                    <span class="info-label">Warnings</span>
+                    <span class="info-label">{{ msgs.logWarningCount || 'Warnings' }}</span>
                     <span class="info-value" style="color: var(--warning)">{{ logStats.warningCount }}</span>
                 </div>
                 <div class="info-row">
-                    <span class="info-label">Errors</span>
+                    <span class="info-label">{{ msgs.logErrorCount || 'Errors' }}</span>
                     <span class="info-value" style="color: var(--error)">{{ logStats.errorCount }}</span>
                 </div>
             </div>
 
             <div v-if="logStats.topErrors && logStats.topErrors.length > 0" class="library-section" style="margin-top: 8px;">
                 <div class="library-section-title" style="color: var(--error)">{{ msgs.logTopErrors || 'Top Errors' }}</div>
-                <div v-for="(e, i) in logStats.topErrors" :key="'err'+i" class="log-stat-item">
-                    <span class="log-stat-count">×{{ e.count }}</span>
-                    <span class="log-stat-msg">{{ e.message }}</span>
+                <div class="log-message-list">
+                    <div v-for="(e, i) in logStats.topErrors" :key="'err' + i" class="log-message-item">
+                        <span class="log-message-text">{{ e.message }}</span>
+                        <span class="log-message-count">×{{ e.count }}</span>
+                    </div>
                 </div>
             </div>
 
             <div v-if="logStats.topWarnings && logStats.topWarnings.length > 0" class="library-section" style="margin-top: 8px;">
                 <div class="library-section-title" style="color: var(--warning)">{{ msgs.logTopWarnings || 'Top Warnings' }}</div>
-                <div v-for="(w, i) in logStats.topWarnings" :key="'warn'+i" class="log-stat-item">
-                    <span class="log-stat-count">×{{ w.count }}</span>
-                    <span class="log-stat-msg">{{ w.message }}</span>
+                <div class="log-message-list">
+                    <div v-for="(w, i) in logStats.topWarnings" :key="'warn' + i" class="log-message-item">
+                        <span class="log-message-text">{{ w.message }}</span>
+                        <span class="log-message-count">×{{ w.count }}</span>
+                    </div>
                 </div>
             </div>
         </template>
@@ -2333,9 +3329,9 @@ onUnmounted(() => {
                 {{ msgs.cacheCleanDescription || 'Clear Engine DJ UI cache to fix display glitches' }}
             </div>
             <div v-if="cacheSizeText" class="library-stats" style="color: var(--warning)">{{ cacheSizeText }}</div>
-            <button class="btn btn-primary no-drag" @click="handleClearCache" :disabled="cacheBusy">
+            <button type="button" class="btn btn-primary no-drag" @click="handleClearCache" :disabled="installDomainBusy">
                 <span v-if="cacheBusy" class="loading-spinner"></span>
-                {{ cacheBusy ? (msgs.cacheClearing || 'Clearing...') : (msgs.cacheCleanButton || 'Clear Cache') }}
+                {{ cacheBusy ? (msgs.cacheCleaning || 'Clearing...') : (msgs.cacheCleanButton || 'Clear Cache') }}
             </button>
         </div>
         </section>
@@ -2396,11 +3392,13 @@ onUnmounted(() => {
         </section>
         <!-- Language -->
         <div class="library-section">
-            <div class="library-section-title">{{ msgs.settingsLanguageLabel || '显示语言' }}</div>
+            <div class="library-section-title">{{ msgs.settingsLanguageLabel || 'Display Language' }}</div>
             <div class="drive-grid no-drag" style="flex-wrap:wrap;">
                 <button v-for="lang in languages" :key="lang.code"
+                    type="button"
                     class="drive-chip"
                     :class="{ active: currentLang === lang.code }"
+                    :aria-pressed="currentLang === lang.code"
                     @click="changeLanguage(lang.code)">
                     <span class="drive-letter" style="font-size:12px;">{{ lang.native }}</span>
                 </button>
@@ -2414,21 +3412,22 @@ onUnmounted(() => {
                 <span class="toggle-switch" :class="{ on: alwaysOnTop }" aria-hidden="true">
                     <span class="toggle-knob"></span>
                 </span>
-                <span>{{ msgs.settingsAlwaysOnTop || '始终置顶' }}</span>
+                <span>{{ msgs.settingsAlwaysOnTop || 'Always on top' }}</span>
             </button>
         </div>
         <!-- Experimental Features -->
         <div class="library-section" style="margin-top:12px;">
-            <div class="library-section-title">{{ msgs.settingsExperimentalLabel || '实验性功能' }}</div>
-            <div class="library-stats" style="margin-bottom:8px;">{{ msgs.settingsExperimentalDesc || '解锁隐藏的开发者功能，请谨慎使用。' }}</div>
+            <div class="library-section-title">{{ msgs.settingsExperimentalLabel || 'Enable Experimental Features' }}</div>
+            <div class="library-stats" style="margin-bottom:8px;">{{ msgs.settingsExperimentalDesc || 'Unlock hidden developer features. Handle with care.' }}</div>
 
             <!-- Toggle -->
-            <label class="no-drag" style="display:flex;align-items:center;gap:10px;cursor:pointer;">
-                <div class="toggle-switch" :class="{ on: experimentalEnabled }" @click="handleExperimentalToggle">
-                    <div class="toggle-knob"></div>
-                </div>
-                <span style="font-size:13px;">{{ experimentalEnabled ? (msgs.settingsExperimentalLabel || '已开启') : (msgs.settingsExperimentalLabel || '已关闭') }}</span>
-            </label>
+            <button type="button" class="always-on-top-setting no-drag" role="switch"
+                :aria-checked="experimentalEnabled" :disabled="experimentalConfirmBusy" @click="handleExperimentalToggle">
+                <span class="toggle-switch" :class="{ on: experimentalEnabled }" aria-hidden="true">
+                    <span class="toggle-knob"></span>
+                </span>
+                <span>{{ experimentalEnabled ? (msgs.settingsExperimentalEnabled || 'Enabled') : (msgs.settingsExperimentalDisabled || 'Disabled') }}</span>
+            </button>
 
             <!-- Countdown confirm -->
             <div v-if="showExperimentalConfirm" class="info-card" style="margin-top:10px;border:1px solid var(--warning);">
@@ -2436,15 +3435,17 @@ onUnmounted(() => {
                     {{ msgs.settingsExperimentalConfirmMsg || '' }}
                 </div>
                 <div class="drive-select-row">
-                    <button class="btn btn-restore-all no-drag" style="flex:1;"
-                        :disabled="experimentalCountdown > 0"
+                    <button type="button" class="btn btn-restore-all no-drag" style="flex:1;"
+                        :disabled="experimentalCountdown > 0 || experimentalConfirmBusy"
                         @click="confirmExperimental">
                         {{ experimentalCountdown > 0
                             ? (experimentalCountdown + 's...')
-                            : (msgs.settingsExperimentalConfirmBtn || '确认开启') }}
+                            : (msgs.settingsExperimentalConfirmBtn || 'I understand the risks, enable') }}
                     </button>
-                    <button class="btn btn-secondary no-drag" style="flex:1;" @click="cancelExperimental">
-                        {{ msgs.restoreButton || '取消' }}
+                    <button type="button" class="btn btn-secondary no-drag" style="flex:1;"
+                        :disabled="experimentalConfirmBusy"
+                        @click="cancelExperimental">
+                        {{ msgs.cancelButton || 'Cancel' }}
                     </button>
                 </div>
             </div>
@@ -2452,18 +3453,18 @@ onUnmounted(() => {
 
         <!-- About -->
         <div class="library-section" style="margin-top:12px;">
-            <div class="library-section-title">{{ msgs.settingsAboutTitle || '关于' }}</div>
+            <div class="library-section-title">{{ msgs.settingsAboutTitle || 'About' }}</div>
             <div class="info-card">
                 <div class="info-row">
                     <span class="info-label">Engine Tools</span>
                     <span class="info-value">v{{ APP_VERSION_LABEL }}</span>
                 </div>
                 <div class="info-row">
-                    <span class="info-label">{{ msgs.settingsContributors || '贡献者' }}</span>
-                    <span class="info-value" style="color:var(--accent);cursor:pointer;" @click="openGitHub">@LaokeQwQ</span>
+                    <span class="info-label">{{ msgs.settingsContributors || 'Contributors' }}</span>
+                    <button type="button" class="author-link-btn no-drag" @click="openGitHub" aria-label="GitHub @LaokeQwQ">@LaokeQwQ</button>
                 </div>
                 <div class="info-row">
-                    <span class="info-label muted" style="font-size:11px;">{{ msgs.settingsAboutDesc || '非官方个人工具' }}</span>
+                    <span class="info-label muted" style="font-size:11px;">{{ msgs.settingsAboutDesc || 'Unofficial personal tool' }}</span>
                 </div>
             </div>
         </div>
@@ -2481,78 +3482,44 @@ onUnmounted(() => {
             <span>{{ uiText.console }} <span class="log-count">{{ logs.length }}</span></span>
             <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" :class="{ rotated: consoleExpanded }" aria-hidden="true"><path d="m5 8 5 5 5-5" /></svg>
         </button>
-        <div class="log-body" v-show="consoleExpanded" ref="logContainer">
+        <div class="log-body" v-if="consoleExpanded" ref="logContainer">
             <div v-if="!logs.length" class="log-empty">{{ uiText.emptyLog }}</div>
-            <div v-for="(entry, i) in logs" :key="i" class="log-entry">{{ entry }}</div>
+            <div v-for="entry in logs" :key="entry.id" class="log-entry">{{ entry.text }}</div>
         </div>
     </section>
     </div>
 </template>
 
 <style>
-/* Bar chart visualization */
-.vis-chart {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 260px;
-  overflow-y: auto;
-}
-.vis-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-}
-.vis-bar-name {
-  width: 100px;
-  min-width: 100px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-secondary);
-  text-align: right;
-  font-size: 10px;
-}
-.vis-bar-outer {
-  flex: 1;
-  height: 14px;
-  background: rgba(255,255,255,0.06);
-  border-radius: 2px;
-  overflow: hidden;
-}
-.vis-bar-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 60%, transparent) 100%);
-  border-radius: 2px;
-  transition: width var(--motion-duration) var(--motion-ease);
-}
-.vis-bar-count {
-  min-width: 24px;
-  text-align: right;
-  color: var(--text-secondary);
-  font-size: 10px;
-}
-
 /* ID3 drop zone */
 .id3-drop-zone {
-  border: 1px dashed rgba(255,255,255,0.2);
+  width: 100%;
+  border: 1px dashed var(--control-border, var(--border));
   border-radius: var(--radius-sm, 6px);
   padding: 14px 12px;
   text-align: center;
+  background: transparent;
+  font-family: inherit;
   cursor: pointer;
   transition: border-color var(--motion-duration), background var(--motion-duration);
   font-size: 12px;
   color: var(--text-secondary);
+  --wails-drop-target: drop;
 }
-.id3-drop-zone:hover,
-.id3-drop-zone.drop-active {
+.id3-drop-zone:hover:not(:disabled),
+.id3-drop-zone.drop-active,
+.id3-drop-zone.wails-drop-target-active {
   border-color: var(--accent);
   background: rgba(var(--accent-rgb, 99,179,237), 0.07);
   color: var(--accent);
 }
+.id3-drop-zone:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  --wails-drop-target: none;
+}
 .id3-drop-filename {
-  color: var(--text-primary);
+  color: var(--text);
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2568,7 +3535,8 @@ onUnmounted(() => {
 .toggle-switch {
   width: 40px;
   height: 22px;
-  background: rgba(255,255,255,0.12);
+  background: var(--bg-card-hover);
+  border: 1px solid var(--border);
   border-radius: 11px;
   position: relative;
   cursor: pointer;
@@ -2577,11 +3545,12 @@ onUnmounted(() => {
 }
 .toggle-switch.on {
   background: var(--accent);
+  border-color: var(--accent);
 }
 .toggle-knob {
   position: absolute;
-  top: 3px;
-  left: 3px;
+  top: 2px;
+  left: 2px;
   width: 16px;
   height: 16px;
   background: #fff;
@@ -2596,24 +3565,6 @@ onUnmounted(() => {
 .track-editing {
   background: rgba(var(--accent-rgb, 99,179,237), 0.12) !important;
   outline: 1px solid var(--accent);
-}
-
-.marquee-text {
-  font-size: 11px;
-  color: var(--text-secondary);
-  opacity: 0;
-  animation: marqueeFadeIn var(--motion-duration) ease forwards;
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  display: inline-block;
-  vertical-align: middle;
-}
-
-@keyframes marqueeFadeIn {
-  from { opacity: 0; transform: translateY(3px); }
-  to   { opacity: 1; transform: translateY(0); }
 }
 </style>
 

@@ -26,3 +26,5 @@ Log/
 *.lib
 *.exp
 *.syso
+# Wails frontend dependency hash stamp
+frontend/package.json.md5
