@@ -203,6 +203,7 @@ export namespace database {
 	    key: number;
 	    keyName: string;
 	    camelot: string;
+	    id3Key: string;
 
 	    static createFrom(source: any = {}) {
 	        return new SyncableTrack(source);
@@ -218,6 +219,7 @@ export namespace database {
 	        this.key = source["key"];
 	        this.keyName = source["keyName"];
 	        this.camelot = source["camelot"];
+	        this.id3Key = source["id3Key"];
 	    }
 	}
 	export class TrackInfo {
@@ -327,6 +329,7 @@ export namespace i18n {
 	    tabStatus: string;
 	    tabDatabase: string;
 	    tabTools: string;
+	    tabPlaylist: string;
 	    dbLibraryPathLabel: string;
 	    dbLibraryNotFound: string;
 	    dbBackupButton: string;
@@ -394,6 +397,7 @@ export namespace i18n {
 	    logOpenDir: string;
 	    logTotalFiles: string;
 	    logTotalLines: string;
+	    logLatestFile: string;
 	    logInfoCount: string;
 	    logWarningCount: string;
 	    logErrorCount: string;
@@ -406,10 +410,18 @@ export namespace i18n {
 	    cacheCleaning: string;
 	    cacheCleanComplete: string;
 	    cacheLatestFile: string;
+	    cacheSizeLabel: string;
 	    updateBadge: string;
 	    updateChecking: string;
 	    updateTooltip: string;
+	    updateCheckButton: string;
+	    updateUpToDateToast: string;
 	    operationSuccess: string;
+	    operationBusyError: string;
+	    cancelButton: string;
+	    refreshButton: string;
+	    loadingLabel: string;
+	    driveTracksCount: string;
 	    libraryStatsTitle: string;
 	    libraryStatsButton: string;
 	    libraryStatsBusy: string;
@@ -420,6 +432,9 @@ export namespace i18n {
 	    missingTracksRemove: string;
 	    missingTracksSelectAll: string;
 	    missingTracksDeselectAll: string;
+	    missingRemoveConfirmTitle: string;
+	    missingRemoveConfirmMessage: string;
+	    missingRemovedToast: string;
 	    playHistoryTitle: string;
 	    playHistoryLoad: string;
 	    playHistoryLoading: string;
@@ -431,11 +446,24 @@ export namespace i18n {
 	    bpmKeySyncReady: string;
 	    bpmKeySyncWrite: string;
 	    bpmKeySyncWriting: string;
+	    syncPreviewButton: string;
+	    syncConfirmTitle: string;
+	    syncConfirmMessage: string;
+	    syncCompletedToast: string;
+	    syncPartialFailedToast: string;
+	    syncNoTracksToast: string;
 	    coverCompressTitle: string;
 	    coverCompressButton: string;
 	    coverCompressCompressing: string;
 	    coverCompressAllLibrary: string;
 	    coverCompressTip: string;
+	    coverCompressConfirmTitle: string;
+	    coverCompressConfirmMessage: string;
+	    coverCompressCompletedToast: string;
+	    coverCompressAllSmallToast: string;
+	    coverCompressPartialFailedToast: string;
+	    coverCompressFailedToast: string;
+	    coverCompressedLabel: string;
 	    totalTracksLabel: string;
 	    totalDurationLabel: string;
 	    librarySizeLabel: string;
@@ -451,6 +479,8 @@ export namespace i18n {
 	    settingsLanguageLabel: string;
 	    settingsAlwaysOnTop: string;
 	    settingsExperimentalLabel: string;
+	    settingsExperimentalEnabled: string;
+	    settingsExperimentalDisabled: string;
 	    settingsExperimentalDesc: string;
 	    settingsExperimentalConfirmTitle: string;
 	    settingsExperimentalConfirmMsg: string;
@@ -467,6 +497,44 @@ export namespace i18n {
 	    id3AlbumPlaceholder: string;
 	    id3YearPlaceholder: string;
 	    id3GenrePlaceholder: string;
+	    id3SaveSuccessToast: string;
+	    id3CoverSetToast: string;
+	    id3CoverClearedToast: string;
+	    id3AllClearedToast: string;
+	    id3UnsupportedDropToast: string;
+	    id3ClearAllConfirmTitle: string;
+	    id3ClearAllConfirmMessage: string;
+	    usbUnlockConfirmTitle: string;
+	    usbUnlockConfirmMessage: string;
+	    usbUnlockSuccessToast: string;
+	    usbNoBlockersToast: string;
+	    midi2DisabledToast: string;
+	    midi2EnabledToast: string;
+	    midi2NotAvailableButton: string;
+	    antiPiracyTitle: string;
+	    antiPiracyDescription: string;
+	    antiPiracyScopePlaylist: string;
+	    antiPiracyScopeFolder: string;
+	    antiPiracyScopeFile: string;
+	    antiPiracyPickFileButton: string;
+	    antiPiracyPickFolderButton: string;
+	    antiPiracySelectPlaylistPlaceholder: string;
+	    antiPiracyV1Button: string;
+	    antiPiracyV2Button: string;
+	    antiPiracyRestoreButton: string;
+	    antiPiracyV1ConfirmTitle: string;
+	    antiPiracyV1ConfirmMessage: string;
+	    antiPiracyV2ConfirmTitle: string;
+	    antiPiracyV2ConfirmMessage: string;
+	    antiPiracyRestoreConfirmTitle: string;
+	    antiPiracyRestoreConfirmMessage: string;
+	    antiPiracyV1DoneToast: string;
+	    antiPiracyV2DoneToast: string;
+	    antiPiracyRestoreDoneToast: string;
+	    antiPiracyBackupExistsBadge: string;
+	    antiPiracyNoBackupBadge: string;
+	    antiPiracyNeedTwoTracksToast: string;
+	    antiPiracyBackupExistsError: string;
 
 	    static createFrom(source: any = {}) {
 	        return new Messages(source);
@@ -539,6 +607,7 @@ export namespace i18n {
 	        this.tabStatus = source["tabStatus"];
 	        this.tabDatabase = source["tabDatabase"];
 	        this.tabTools = source["tabTools"];
+	        this.tabPlaylist = source["tabPlaylist"];
 	        this.dbLibraryPathLabel = source["dbLibraryPathLabel"];
 	        this.dbLibraryNotFound = source["dbLibraryNotFound"];
 	        this.dbBackupButton = source["dbBackupButton"];
@@ -606,6 +675,7 @@ export namespace i18n {
 	        this.logOpenDir = source["logOpenDir"];
 	        this.logTotalFiles = source["logTotalFiles"];
 	        this.logTotalLines = source["logTotalLines"];
+	        this.logLatestFile = source["logLatestFile"];
 	        this.logInfoCount = source["logInfoCount"];
 	        this.logWarningCount = source["logWarningCount"];
 	        this.logErrorCount = source["logErrorCount"];
@@ -618,10 +688,18 @@ export namespace i18n {
 	        this.cacheCleaning = source["cacheCleaning"];
 	        this.cacheCleanComplete = source["cacheCleanComplete"];
 	        this.cacheLatestFile = source["cacheLatestFile"];
+	        this.cacheSizeLabel = source["cacheSizeLabel"];
 	        this.updateBadge = source["updateBadge"];
 	        this.updateChecking = source["updateChecking"];
 	        this.updateTooltip = source["updateTooltip"];
+	        this.updateCheckButton = source["updateCheckButton"];
+	        this.updateUpToDateToast = source["updateUpToDateToast"];
 	        this.operationSuccess = source["operationSuccess"];
+	        this.operationBusyError = source["operationBusyError"];
+	        this.cancelButton = source["cancelButton"];
+	        this.refreshButton = source["refreshButton"];
+	        this.loadingLabel = source["loadingLabel"];
+	        this.driveTracksCount = source["driveTracksCount"];
 	        this.libraryStatsTitle = source["libraryStatsTitle"];
 	        this.libraryStatsButton = source["libraryStatsButton"];
 	        this.libraryStatsBusy = source["libraryStatsBusy"];
@@ -632,6 +710,9 @@ export namespace i18n {
 	        this.missingTracksRemove = source["missingTracksRemove"];
 	        this.missingTracksSelectAll = source["missingTracksSelectAll"];
 	        this.missingTracksDeselectAll = source["missingTracksDeselectAll"];
+	        this.missingRemoveConfirmTitle = source["missingRemoveConfirmTitle"];
+	        this.missingRemoveConfirmMessage = source["missingRemoveConfirmMessage"];
+	        this.missingRemovedToast = source["missingRemovedToast"];
 	        this.playHistoryTitle = source["playHistoryTitle"];
 	        this.playHistoryLoad = source["playHistoryLoad"];
 	        this.playHistoryLoading = source["playHistoryLoading"];
@@ -643,11 +724,24 @@ export namespace i18n {
 	        this.bpmKeySyncReady = source["bpmKeySyncReady"];
 	        this.bpmKeySyncWrite = source["bpmKeySyncWrite"];
 	        this.bpmKeySyncWriting = source["bpmKeySyncWriting"];
+	        this.syncPreviewButton = source["syncPreviewButton"];
+	        this.syncConfirmTitle = source["syncConfirmTitle"];
+	        this.syncConfirmMessage = source["syncConfirmMessage"];
+	        this.syncCompletedToast = source["syncCompletedToast"];
+	        this.syncPartialFailedToast = source["syncPartialFailedToast"];
+	        this.syncNoTracksToast = source["syncNoTracksToast"];
 	        this.coverCompressTitle = source["coverCompressTitle"];
 	        this.coverCompressButton = source["coverCompressButton"];
 	        this.coverCompressCompressing = source["coverCompressCompressing"];
 	        this.coverCompressAllLibrary = source["coverCompressAllLibrary"];
 	        this.coverCompressTip = source["coverCompressTip"];
+	        this.coverCompressConfirmTitle = source["coverCompressConfirmTitle"];
+	        this.coverCompressConfirmMessage = source["coverCompressConfirmMessage"];
+	        this.coverCompressCompletedToast = source["coverCompressCompletedToast"];
+	        this.coverCompressAllSmallToast = source["coverCompressAllSmallToast"];
+	        this.coverCompressPartialFailedToast = source["coverCompressPartialFailedToast"];
+	        this.coverCompressFailedToast = source["coverCompressFailedToast"];
+	        this.coverCompressedLabel = source["coverCompressedLabel"];
 	        this.totalTracksLabel = source["totalTracksLabel"];
 	        this.totalDurationLabel = source["totalDurationLabel"];
 	        this.librarySizeLabel = source["librarySizeLabel"];
@@ -663,6 +757,8 @@ export namespace i18n {
 	        this.settingsLanguageLabel = source["settingsLanguageLabel"];
 	        this.settingsAlwaysOnTop = source["settingsAlwaysOnTop"];
 	        this.settingsExperimentalLabel = source["settingsExperimentalLabel"];
+	        this.settingsExperimentalEnabled = source["settingsExperimentalEnabled"];
+	        this.settingsExperimentalDisabled = source["settingsExperimentalDisabled"];
 	        this.settingsExperimentalDesc = source["settingsExperimentalDesc"];
 	        this.settingsExperimentalConfirmTitle = source["settingsExperimentalConfirmTitle"];
 	        this.settingsExperimentalConfirmMsg = source["settingsExperimentalConfirmMsg"];
@@ -679,6 +775,44 @@ export namespace i18n {
 	        this.id3AlbumPlaceholder = source["id3AlbumPlaceholder"];
 	        this.id3YearPlaceholder = source["id3YearPlaceholder"];
 	        this.id3GenrePlaceholder = source["id3GenrePlaceholder"];
+	        this.id3SaveSuccessToast = source["id3SaveSuccessToast"];
+	        this.id3CoverSetToast = source["id3CoverSetToast"];
+	        this.id3CoverClearedToast = source["id3CoverClearedToast"];
+	        this.id3AllClearedToast = source["id3AllClearedToast"];
+	        this.id3UnsupportedDropToast = source["id3UnsupportedDropToast"];
+	        this.id3ClearAllConfirmTitle = source["id3ClearAllConfirmTitle"];
+	        this.id3ClearAllConfirmMessage = source["id3ClearAllConfirmMessage"];
+	        this.usbUnlockConfirmTitle = source["usbUnlockConfirmTitle"];
+	        this.usbUnlockConfirmMessage = source["usbUnlockConfirmMessage"];
+	        this.usbUnlockSuccessToast = source["usbUnlockSuccessToast"];
+	        this.usbNoBlockersToast = source["usbNoBlockersToast"];
+	        this.midi2DisabledToast = source["midi2DisabledToast"];
+	        this.midi2EnabledToast = source["midi2EnabledToast"];
+	        this.midi2NotAvailableButton = source["midi2NotAvailableButton"];
+	        this.antiPiracyTitle = source["antiPiracyTitle"];
+	        this.antiPiracyDescription = source["antiPiracyDescription"];
+	        this.antiPiracyScopePlaylist = source["antiPiracyScopePlaylist"];
+	        this.antiPiracyScopeFolder = source["antiPiracyScopeFolder"];
+	        this.antiPiracyScopeFile = source["antiPiracyScopeFile"];
+	        this.antiPiracyPickFileButton = source["antiPiracyPickFileButton"];
+	        this.antiPiracyPickFolderButton = source["antiPiracyPickFolderButton"];
+	        this.antiPiracySelectPlaylistPlaceholder = source["antiPiracySelectPlaylistPlaceholder"];
+	        this.antiPiracyV1Button = source["antiPiracyV1Button"];
+	        this.antiPiracyV2Button = source["antiPiracyV2Button"];
+	        this.antiPiracyRestoreButton = source["antiPiracyRestoreButton"];
+	        this.antiPiracyV1ConfirmTitle = source["antiPiracyV1ConfirmTitle"];
+	        this.antiPiracyV1ConfirmMessage = source["antiPiracyV1ConfirmMessage"];
+	        this.antiPiracyV2ConfirmTitle = source["antiPiracyV2ConfirmTitle"];
+	        this.antiPiracyV2ConfirmMessage = source["antiPiracyV2ConfirmMessage"];
+	        this.antiPiracyRestoreConfirmTitle = source["antiPiracyRestoreConfirmTitle"];
+	        this.antiPiracyRestoreConfirmMessage = source["antiPiracyRestoreConfirmMessage"];
+	        this.antiPiracyV1DoneToast = source["antiPiracyV1DoneToast"];
+	        this.antiPiracyV2DoneToast = source["antiPiracyV2DoneToast"];
+	        this.antiPiracyRestoreDoneToast = source["antiPiracyRestoreDoneToast"];
+	        this.antiPiracyBackupExistsBadge = source["antiPiracyBackupExistsBadge"];
+	        this.antiPiracyNoBackupBadge = source["antiPiracyNoBackupBadge"];
+	        this.antiPiracyNeedTwoTracksToast = source["antiPiracyNeedTwoTracksToast"];
+	        this.antiPiracyBackupExistsError = source["antiPiracyBackupExistsError"];
 	    }
 	}
 
@@ -950,6 +1084,7 @@ export namespace storage {
 	    experimentalEnabled: boolean;
 	    experimentalActivations?: string[];
 	    termsAccepted: boolean;
+	    midi2OriginalStarts?: Record<string, number>;
 
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -965,6 +1100,7 @@ export namespace storage {
 	        this.experimentalEnabled = source["experimentalEnabled"];
 	        this.experimentalActivations = source["experimentalActivations"];
 	        this.termsAccepted = source["termsAccepted"];
+	        this.midi2OriginalStarts = source["midi2OriginalStarts"];
 	    }
 
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

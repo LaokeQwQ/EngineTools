@@ -7,6 +7,11 @@ on:
       - "internal/uifix/native/**"
       - "internal/uifix/assets/version.bin"
       - ".github/workflows/uifix-native.yml"
+  pull_request:
+    paths:
+      - "internal/uifix/native/**"
+      - "internal/uifix/assets/version.bin"
+      - ".github/workflows/uifix-native.yml"
 
 permissions:
   contents: read
@@ -14,6 +19,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 

@@ -64,7 +64,7 @@
     --selection-bg: #e3f9fa;
 }
 
-:root[data-theme='light'] :is(.btn-primary, .update-badge:not(.checking), .btn-restore:hover:not(:disabled), .drive-chip.active, .playlist-chip.active) {
+:root[data-theme='light'] :is(.btn-primary, .update-badge:not(.checking), .drive-chip.active, .playlist-chip.active) {
     background: var(--cyan-fill);
     color: var(--accent-contrast);
 }
@@ -193,6 +193,9 @@
 .cache-help-tooltip { position: absolute; top: 50%; left: calc(100% + 10px); z-index: 100; width: clamp(180px, 22vw, 260px); max-width: 65vw; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-card); color: var(--text); box-shadow: 0 6px 20px rgba(0,0,0,.2); font-size: 12px; font-weight: 400; line-height: 1.6; white-space: normal; overflow-wrap: anywhere; opacity: 0; visibility: hidden; transform: translate(-4px, -50%); transition: opacity var(--motion-duration), transform var(--motion-duration), visibility var(--motion-duration); pointer-events: none; }
 .cache-help-tooltip::before { content: ''; position: absolute; top: 50%; left: -5px; width: 8px; height: 8px; border-left: 1px solid var(--border); border-bottom: 1px solid var(--border); background: var(--bg-card); transform: translateY(-50%) rotate(45deg); }
 .cache-help:hover .cache-help-tooltip, .cache-help:focus-within .cache-help-tooltip { opacity: 1; visibility: visible; transform: translate(0, -50%); }
+#cache-help-tooltip { top: calc(100% + 8px); right: 0; left: auto; transform: translateY(-4px); }
+#cache-help-tooltip::before { top: -5px; right: 5px; left: auto; border-left: 1px solid var(--border); border-top: 1px solid var(--border); border-bottom: 0; transform: rotate(45deg); }
+.cache-help:hover #cache-help-tooltip, .cache-help:focus-within #cache-help-tooltip { transform: translateY(0); }
 .engine-cache-section.overview-panel > .actions { margin-top: 13px; }
 .engine-cache-section.overview-panel .engine-cache-error { margin-top: 12px; }
 
@@ -253,7 +256,6 @@
 .compatibility-details dt:first-child { margin-top: 0; }
 .compatibility-details dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .compatibility-details code { font-family: Consolas, monospace; font-size: 11px; }
-.workspace .vis-bar-outer { background: var(--bg-card-hover); }
 
 .app-shell > .log-section { grid-area: console; height: 170px; min-height: 0; background: var(--panel-bg); }
 .app-shell > .log-section.collapsed { height: 37px; }
@@ -276,9 +278,8 @@
     .overview-content > .info-card { grid-template-columns: minmax(0,1fr); gap: 10px; }
     .theme-choices { gap: 9px; }
     .nav-item { gap: 8px; padding-left: 9px; font-size: 12px; }
-}
-@media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+    #cache-help-tooltip { left: 0; right: auto; }
+    #cache-help-tooltip::before { left: 5px; right: auto; }
 }
 /* Match all controls to the selected theme, including existing switches. */
 :root { --font-sans: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif; }
@@ -387,16 +388,20 @@ html, body, .app-shell, .app-shell > .header, .sidebar,
                 border-color var(--motion-duration) var(--motion-ease);
 }
 
-.app-shell :is(button, input, select, textarea, .nav-item, .status-card,
-.info-card, .library-card, .tool-panel, .overview-panel, .appearance-section,
+.app-shell :is(button:not(.playlist-track-row), input, select, textarea, .nav-item, .status-card,
+.info-card, .tool-panel, .overview-panel, .appearance-section,
 .theme-option, .settings-content > .library-section, .library-content > .library-section,
-.drive-chip, .playlist-chip, .playlist-track-row, .id3-drop-zone, .id3-cover-img,
+.drive-chip, .playlist-chip, .id3-drop-zone, .id3-cover-img,
 .toggle-switch, .toggle-knob, .setting-switch, .setting-switch > span,
 .folder-btn, .status-detail, .status-title, .info-label, .info-value,
 .library-section-title, .library-stats, .setting-description, .theme-option-label) {
     transition-property: background-color, color, border-color, box-shadow, opacity, transform, border-radius;
     transition-duration: var(--motion-duration);
     transition-timing-function: var(--motion-ease);
+}
+
+.app-shell .playlist-track-list .playlist-track-row {
+    transition: background-color 0.12s ease;
 }
 
 .app-shell :is(.btn, .drive-chip, .playlist-chip, .theme-option):active:not(:disabled) {

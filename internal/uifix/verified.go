@@ -10,7 +10,7 @@ import (
 )
 
 // Bump this revision when scanner/probe rules change independently of the DLL.
-const compatibilityRevision = "1"
+const compatibilityRevision = "2"
 
 func compatibilityValidator() string {
 	digest := sha256.Sum256(proxyBinary)

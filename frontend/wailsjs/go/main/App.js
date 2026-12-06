@@ -130,6 +130,18 @@ export function ID3GetCover(arg1) {
   return window['go']['main']['App']['ID3GetCover'](arg1);
 }
 
+export function ID3HasAntiPiracyBackup(arg1) {
+  return window['go']['main']['App']['ID3HasAntiPiracyBackup'](arg1);
+}
+
+export function ID3HasAntiPiracyBackupKey(arg1) {
+  return window['go']['main']['App']['ID3HasAntiPiracyBackupKey'](arg1);
+}
+
+export function ID3HasAntiPiracyBackupPlaylist(arg1, arg2) {
+  return window['go']['main']['App']['ID3HasAntiPiracyBackupPlaylist'](arg1, arg2);
+}
+
 export function ID3PickDir() {
   return window['go']['main']['App']['ID3PickDir']();
 }
@@ -138,12 +150,16 @@ export function ID3PickFile() {
   return window['go']['main']['App']['ID3PickFile']();
 }
 
+export function ID3PickImage() {
+  return window['go']['main']['App']['ID3PickImage']();
+}
+
 export function ID3ReadTag(arg1) {
   return window['go']['main']['App']['ID3ReadTag'](arg1);
 }
 
-export function ID3SetCover(arg1) {
-  return window['go']['main']['App']['ID3SetCover'](arg1);
+export function ID3SetCover(arg1, arg2) {
+  return window['go']['main']['App']['ID3SetCover'](arg1, arg2);
 }
 
 export function ID3WriteTag(arg1, arg2, arg3, arg4, arg5, arg6) {

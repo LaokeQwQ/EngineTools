@@ -1,9 +1,9 @@
 package midi
 
 import (
+	"EngineTools/internal/storage"
+	"errors"
 	"fmt"
-
-	"golang.org/x/sys/windows/registry"
 )
 
 // MIDI 2.0 driver service registry paths (Windows 11 24H2+).
@@ -22,43 +22,115 @@ var midi2Services = []string{
 const (
 	// startDisabled marks a driver as disabled (won't load).
 	startDisabled uint32 = 4
-	// startDemand marks a driver as manual/demand-start (default for most of these).
+	// startDemand marks a driver as manual/demand-start (fallback when no saved value exists).
 	startDemand uint32 = 3
 )
 
-// IsMIDI2Disabled checks whether MIDI 2.0 services are currently disabled.
-// Returns true if the main Midi2.MidiSrv service has Start == 4 (disabled).
-func IsMIDI2Disabled() (bool, error) {
-	k, err := registry.OpenKey(
-		registry.LOCAL_MACHINE,
-		midi2Services[0],
-		registry.READ,
-	)
-	if err != nil {
-		// Key doesn't exist = MIDI 2.0 not installed on this system
-		return false, fmt.Errorf("MIDI 2.0 not found")
-	}
-	defer k.Close()
+var errServiceNotExist = errors.New("service does not exist")
 
-	val, _, err := k.GetIntegerValue("Start")
-	if err != nil {
-		return false, fmt.Errorf("failed to read Start value: %w", err)
-	}
-
-	return val == uint64(startDisabled), nil
+type serviceRegistry interface {
+	GetStart(keyPath string) (uint32, error)
+	SetStart(keyPath string, startValue uint32) error
 }
 
-// DisableMIDI2 sets Start=4 (disabled) on all MIDI 2.0 service entries.
-// The classic MIDI 1.0 service (midisrv / Windows.MIDI.Services) is NOT touched.
-func DisableMIDI2() (int, error) {
-	count := 0
+type startsStore interface {
+	Load() (map[string]uint32, error)
+	Save(starts map[string]uint32) error
+}
+
+type settingsStartsStore struct{}
+
+func (settingsStartsStore) Load() (map[string]uint32, error) {
+	s, err := storage.ReadSettings()
+	if err != nil {
+		return nil, err
+	}
+	if len(s.MIDI2OriginalStarts) == 0 {
+		return map[string]uint32{}, nil
+	}
+	out := make(map[string]uint32, len(s.MIDI2OriginalStarts))
+	for k, v := range s.MIDI2OriginalStarts {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (settingsStartsStore) Save(starts map[string]uint32) error {
+	return storage.UpdateSettings(func(s *storage.Settings) {
+		if len(starts) == 0 {
+			s.MIDI2OriginalStarts = nil
+			return
+		}
+		cp := make(map[string]uint32, len(starts))
+		for k, v := range starts {
+			cp[k] = v
+		}
+		s.MIDI2OriginalStarts = cp
+	})
+}
+
+func isMIDI2DisabledWith(reg serviceRegistry) (bool, error) {
+	val, err := reg.GetStart(midi2Services[0])
+	if err != nil {
+		if errors.Is(err, errServiceNotExist) {
+			return false, fmt.Errorf("MIDI 2.0 not found")
+		}
+		return false, fmt.Errorf("failed to read MIDI 2.0 service Start value: %w", err)
+	}
+	return val == startDisabled, nil
+}
+
+func disableMIDI2With(reg serviceRegistry, store startsStore) (int, error) {
+	saved, err := store.Load()
+	if err != nil {
+		return 0, fmt.Errorf("failed to load saved MIDI 2.0 start types: %w", err)
+	}
+	if saved == nil {
+		saved = make(map[string]uint32)
+	}
+
+	var (
+		toDisable []string
+		errs      []error
+		dirty     bool
+	)
+
 	for _, path := range midi2Services {
-		err := setServiceStart(path, startDisabled)
+		orig, err := reg.GetStart(path)
 		if err != nil {
-			// Skip services that don't exist on this build
+			if errors.Is(err, errServiceNotExist) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		if _, exists := saved[path]; !exists && orig != startDisabled {
+			saved[path] = orig
+			dirty = true
+		}
+		toDisable = append(toDisable, path)
+	}
+
+	if dirty {
+		if err := store.Save(saved); err != nil {
+			return 0, fmt.Errorf("failed to persist original MIDI 2.0 start types: %w", err)
+		}
+	}
+
+	count := 0
+	for _, path := range toDisable {
+		if err := reg.SetStart(path, startDisabled); err != nil {
+			if errors.Is(err, errServiceNotExist) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
 		count++
+	}
+
+	if len(errs) > 0 {
+		return count, fmt.Errorf("failed to disable MIDI 2.0 services: %w", errors.Join(errs...))
 	}
 	if count == 0 {
 		return 0, fmt.Errorf("no MIDI 2.0 services found on this system")
@@ -66,32 +138,40 @@ func DisableMIDI2() (int, error) {
 	return count, nil
 }
 
-// EnableMIDI2 restores Start=3 (demand/manual) on all MIDI 2.0 service entries.
-func EnableMIDI2() (int, error) {
+func enableMIDI2With(reg serviceRegistry, store startsStore) (int, error) {
+	saved, err := store.Load()
+	if err != nil || saved == nil {
+		saved = map[string]uint32{}
+	}
+
 	count := 0
+	var errs []error
 	for _, path := range midi2Services {
-		err := setServiceStart(path, startDemand)
-		if err != nil {
+		target := startDemand
+		if orig, ok := saved[path]; ok && orig != startDisabled {
+			target = orig
+		}
+		if err := reg.SetStart(path, target); err != nil {
+			if errors.Is(err, errServiceNotExist) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
 		count++
 	}
+
+	if len(errs) > 0 {
+		return count, fmt.Errorf("failed to enable MIDI 2.0 services: %w", errors.Join(errs...))
+	}
 	if count == 0 {
 		return 0, fmt.Errorf("no MIDI 2.0 services found on this system")
 	}
-	return count, nil
-}
 
-func setServiceStart(keyPath string, startValue uint32) error {
-	k, err := registry.OpenKey(
-		registry.LOCAL_MACHINE,
-		keyPath,
-		registry.SET_VALUE,
-	)
-	if err != nil {
-		return err
+	if len(saved) > 0 {
+		if err := store.Save(nil); err != nil {
+			return count, fmt.Errorf("MIDI 2.0 services restored, but failed to clear saved start types: %w", err)
+		}
 	}
-	defer k.Close()
-
-	return k.SetDWordValue("Start", startValue)
+	return count, nil
 }
