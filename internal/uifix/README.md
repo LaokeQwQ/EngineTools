@@ -27,15 +27,27 @@ loads the same embedded proxy in an isolated process without starting that worke
 ## Compatibility
 
 Known EXE/Core/Network hash combinations use reviewed profiles (5.1.0,
-5.3.0 and 5.4.0). Unknown combinations use PE import and x64 instruction-boundary scanning.
-Displayed Engine DJ version strings do not select compatibility.
+5.3.0 and 5.4.0). Unknown combinations use PE import/IAT and `.pdata`
+function-range call-site scanning (`FF 15` RIP-relative indirect calls) in Go,
+followed at runtime by native x64 instruction-boundary verification from each
+`.pdata` function entry using vendored HDE64. Note that HDE64 covers baseline
+x64/SSE2/SSE3 opcodes and conservatively rejects AVX/VEX/EVEX/SSE4 prefixes
+with error code `15`, safely disabling caching rather than hooking an
+unverified call site. Displayed Engine DJ version strings do not select
+compatibility.
 
 Engine DJ 5.4.0.37ba517494 (Windows x64) ships Qt Core and Network 6.7.2.0.
 The standalone Qt ABI probe passed, and live monitoring confirmed increasing cache hits.
 
-Unknown builds also run an isolated Qt ABI probe before installation. A
-temporary copy of the embedded version.dll is removed after the probe process
-exits, including failed probes. Successful file hashes, caller RVAs, validation
+Unknown builds also run an isolated, de-elevated Qt ABI probe (restricted token
+without Administrators group membership or elevated privileges, at Medium IL)
+before installation. A temporary copy of the embedded version.dll is extracted
+into an ACL-protected temp directory, verified under a `FILE_SHARE_READ`-only
+handle before `LoadLibraryEx` (`LOAD_LIBRARY_SEARCH_SYSTEM32`), and removed
+along with its directory after the probe process exits (including failed
+probes). Target `Qt6Core.dll` and `Qt6Network.dll` are likewise locked and
+SHA-256 verified before loading (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+LOAD_LIBRARY_SEARCH_SYSTEM32`). Successful file hashes, caller RVAs, validation
 time and detector identity are saved in setting.json. Matching EXE/Qt files and
 detector identity reuse the result across restarts without scanning or probing.
 Any target file or detector change invalidates the saved result. Failed checks
@@ -89,9 +101,10 @@ Native directory layout:
 - `native/build.cmd`: x64 MSVC build entry point.
 - `assets/version.bin`: embedded DLL payload used by the Go installer.
 
-Install protection is covered by runtime checks against a closed Engine DJ
-installation; the repository has no automated tests for these paths. Run
-`go test ./...` to compile the packages. These checks do not start Engine DJ.
-Network switching and hardware reconnection require runtime verification.
+Pure-Go profile, proxy packaging/integrity, PE RVA bounds, fallback ring
+drain, compatibility caching, and offline upgrade detection paths are covered
+by cross-platform unit tests (`go test -race -v ./internal/uifix/...`). Live
+Engine DJ hooking, network switching, and hardware reconnection still require
+runtime verification on Windows.
 
 MinHook v1.3.4 is vendored at native/minhook; its license is in THIRD_PARTY.txt.

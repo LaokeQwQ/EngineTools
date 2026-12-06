@@ -57,23 +57,28 @@ func readImage(path, expectedHash string) (*imageReader, error) {
 	}
 	return &imageReader{file: file, data: data, header: header}, nil
 }
-func (r *imageReader) read(rva uint32, size uint64) ([]byte, error) {
+func (r *imageReader) read(rva uint64, size uint64) ([]byte, error) {
+	if rva > 0xffffffff || size > uint64(len(r.data)) || rva+size > 0x100000000 {
+		return nil, fmt.Errorf("PE RVA 0x%x+%d is out of range", rva, size)
+	}
 	for _, section := range r.file.Sections {
-		if uint64(rva) >= uint64(section.VirtualAddress) && uint64(rva)+size <= uint64(section.VirtualAddress)+uint64(section.Size) {
-			start := uint64(section.Offset) + uint64(rva-section.VirtualAddress)
-			if start+size <= uint64(len(r.data)) {
+		secVA := uint64(section.VirtualAddress)
+		secSize := uint64(section.Size)
+		if rva >= secVA && rva+size <= secVA+secSize {
+			start := uint64(section.Offset) + (rva - secVA)
+			if start <= uint64(len(r.data)) && size <= uint64(len(r.data))-start {
 				return r.data[start : start+size], nil
 			}
 		}
 	}
 	return nil, fmt.Errorf("PE RVA 0x%x is outside file-backed sections", rva)
 }
-func (r *imageReader) text(rva uint32) (string, error) {
-	if rva == 0 {
-		return "", fmt.Errorf("null PE name RVA")
+func (r *imageReader) text(rva uint64) (string, error) {
+	if rva == 0 || rva > 0xffffffff {
+		return "", fmt.Errorf("null or out-of-range PE name RVA")
 	}
 	var name []byte
-	for i := uint32(0); i < 4096 && uint64(rva)+uint64(i) <= 0xffffffff; i++ {
+	for i := uint64(0); i < 4096 && rva+i <= 0xffffffff; i++ {
 		b, err := r.read(rva+i, 1)
 		if err != nil {
 			return "", err
@@ -90,7 +95,7 @@ func (r *imageReader) exports() (map[string]bool, error) {
 	if dir.VirtualAddress == 0 || dir.Size < 40 {
 		return nil, fmt.Errorf("missing PE exports")
 	}
-	table, err := r.read(dir.VirtualAddress, 40)
+	table, err := r.read(uint64(dir.VirtualAddress), 40)
 	if err != nil {
 		return nil, err
 	}
@@ -99,13 +104,13 @@ func (r *imageReader) exports() (map[string]bool, error) {
 	if count > 65536 {
 		return nil, fmt.Errorf("too many PE exports")
 	}
-	array, err := r.read(names, uint64(count)*4)
+	array, err := r.read(uint64(names), uint64(count)*4)
 	if err != nil {
 		return nil, err
 	}
 	result := make(map[string]bool, count)
 	for i := uint32(0); i < count; i++ {
-		name, err := r.text(binary.LittleEndian.Uint32(array[i*4:]))
+		name, err := r.text(uint64(binary.LittleEndian.Uint32(array[i*4:])))
 		if err != nil {
 			return nil, err
 		}
@@ -120,30 +125,33 @@ func (r *imageReader) lookupSlot() (uint32, error) {
 	}
 	var slot uint32
 	terminated := false
-	for offset := uint32(0); offset+20 <= dir.Size; offset += 20 {
-		descriptor, err := r.read(dir.VirtualAddress+offset, 20)
+	zeroDescriptor := make([]byte, 20)
+	for offset := uint64(0); offset+20 <= uint64(dir.Size); offset += 20 {
+		descRVA := uint64(dir.VirtualAddress) + offset
+		descriptor, err := r.read(descRVA, 20)
 		if err != nil {
 			return 0, err
 		}
-		if bytes.Equal(descriptor, make([]byte, 20)) {
+		if bytes.Equal(descriptor, zeroDescriptor) {
 			terminated = true
 			break
 		}
-		name, err := r.text(binary.LittleEndian.Uint32(descriptor[12:16]))
+		name, err := r.text(uint64(binary.LittleEndian.Uint32(descriptor[12:16])))
 		if err != nil {
 			return 0, err
 		}
 		if !strings.EqualFold(name, "Qt6Network.dll") {
 			continue
 		}
-		original := binary.LittleEndian.Uint32(descriptor[0:4])
-		iat := binary.LittleEndian.Uint32(descriptor[16:20])
+		original := uint64(binary.LittleEndian.Uint32(descriptor[0:4]))
+		iat := uint64(binary.LittleEndian.Uint32(descriptor[16:20]))
 		if original == 0 || iat == 0 {
 			return 0, fmt.Errorf("Qt imports have no on-disk lookup table")
 		}
 		ended := false
-		for index := uint32(0); index < 16384; index++ {
-			thunk, err := r.read(original+index*8, 8)
+		for index := uint64(0); index < 16384; index++ {
+			thunkRVA := original + index*8
+			thunk, err := r.read(thunkRVA, 8)
 			if err != nil {
 				return 0, err
 			}
@@ -158,7 +166,7 @@ func (r *imageReader) lookupSlot() (uint32, error) {
 			if address > 0xfffffffd {
 				return 0, fmt.Errorf("invalid import name RVA")
 			}
-			symbol, err := r.text(uint32(address) + 2)
+			symbol, err := r.text(address + 2)
 			if err != nil {
 				return 0, err
 			}
@@ -166,10 +174,14 @@ func (r *imageReader) lookupSlot() (uint32, error) {
 				if slot != 0 {
 					return 0, fmt.Errorf("ambiguous Qt interface lookup import")
 				}
-				slot = iat + index*8
-				if _, err := r.read(slot, 8); err != nil {
+				slotRVA := iat + index*8
+				if slotRVA > 0xffffffff-8 {
+					return 0, fmt.Errorf("import IAT slot RVA overflow")
+				}
+				if _, err := r.read(slotRVA, 8); err != nil {
 					return 0, err
 				}
+				slot = uint32(slotRVA)
 			}
 		}
 		if !ended {
@@ -189,7 +201,7 @@ func (r *imageReader) functions() ([]functionRange, error) {
 	if dir.VirtualAddress == 0 || dir.Size == 0 || dir.Size%12 != 0 || dir.Size > 24<<20 {
 		return nil, fmt.Errorf("missing/invalid x64 exception directory")
 	}
-	data, err := r.read(dir.VirtualAddress, uint64(dir.Size))
+	data, err := r.read(uint64(dir.VirtualAddress), uint64(dir.Size))
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +231,7 @@ func (r *imageReader) scanCallers(slot uint32) ([]uint32, error) {
 		if section.VirtualSize != 0 && section.VirtualSize < size {
 			size = section.VirtualSize
 		}
-		code, err := r.read(section.VirtualAddress, uint64(size))
+		code, err := r.read(uint64(section.VirtualAddress), uint64(size))
 		if err != nil {
 			return nil, err
 		}
@@ -228,6 +240,9 @@ func (r *imageReader) scanCallers(slot uint32) ([]uint32, error) {
 				continue
 			}
 			call := uint64(section.VirtualAddress) + uint64(offset)
+			if call+6 > 0xffffffff {
+				return nil, fmt.Errorf("query call RVA overflow")
+			}
 			target := int64(call+6) + int64(int32(binary.LittleEndian.Uint32(code[offset+2:])))
 			if target != int64(slot) {
 				continue
@@ -246,6 +261,11 @@ func (r *imageReader) scanCallers(slot uint32) ([]uint32, error) {
 		return nil, fmt.Errorf("no supported direct Qt query calls found")
 	}
 	sort.Slice(callers, func(i, j int) bool { return callers[i] < callers[j] })
+	for i := 1; i < len(callers); i++ {
+		if callers[i] == callers[i-1] {
+			return nil, fmt.Errorf("duplicate query call site RVA 0x%x", callers[i])
+		}
+	}
 	return callers, nil
 }
 

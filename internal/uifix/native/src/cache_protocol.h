@@ -20,3 +20,5 @@ struct CacheDiagnostics {
 };
 constexpr size_t CacheMappingBytes = CacheStatusBytes + sizeof(CacheDiagnostics);
 extern "C" void SetCacheDiagnostics(CacheDiagnostics* diagnostics);
+extern "C" DWORD WINAPI RunInstalledCache(volatile LONG64* shared, const uint32_t* callers, uint32_t callerCount);
+bool HashFileHandleSha256(HANDLE file, uint64_t length, unsigned char* output);

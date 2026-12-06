@@ -3,16 +3,13 @@ package uifix
 import (
 	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
-
-	"EngineTools/internal/process"
-	"golang.org/x/sys/windows"
+	"time"
 )
 
 //go:embed THIRD_PARTY.txt
@@ -42,60 +39,101 @@ type State struct {
 	Stats         Stats  `json:"stats"`
 }
 
+type cachedFileHash struct {
+	size    int64
+	modTime time.Time
+	digest  [32]byte
+}
+
 type Manager struct {
-	mu          sync.Mutex
-	diagnostics map[uint32]diagnosticCursor
+	mu            sync.Mutex
+	diagnostics   map[uint32]diagnosticCursor
+	fileHashCache map[string]cachedFileHash
 }
 
 func New() *Manager { return &Manager{} }
 
-func findEngine(directory string) (uint32, error) {
-	if directory == "" {
-		return 0, nil
-	}
-	items, err := process.FindRunningExesInDir(directory)
+// cachedFileSHA256 hashes a target file and caches the digest by (path, size, modTime)
+// so 2-second status polling detects offline Engine DJ/Qt upgrades without re-reading
+// large binaries on every tick. Caller must hold m.mu.
+func (m *Manager) cachedFileSHA256(path string) ([32]byte, error) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return 0, err
+		delete(m.fileHashCache, path)
+		return [32]byte{}, err
 	}
-	var pid uint32
-	expected := filepath.Join(directory, "Engine DJ.exe")
-	for _, item := range items {
-		if strings.EqualFold(item.Name, "Engine DJ.exe") {
-			if !strings.EqualFold(filepath.Clean(item.ExePath), filepath.Clean(expected)) {
-				return 0, errors.New("Engine DJ is running from a different installation")
-			}
-			if pid != 0 {
-				return 0, errors.New("Multiple Engine DJ processes are running")
-			}
-			pid = item.PID
+	if !info.Mode().IsRegular() {
+		delete(m.fileHashCache, path)
+		return [32]byte{}, fmt.Errorf("not a regular file: %s", filepath.Base(path))
+	}
+	if m.fileHashCache != nil {
+		if entry, ok := m.fileHashCache[path]; ok && entry.size == info.Size() && entry.modTime.Equal(info.ModTime()) {
+			return entry.digest, nil
 		}
 	}
-	return pid, nil
+	file, err := os.Open(path)
+	if err != nil {
+		delete(m.fileHashCache, path)
+		return [32]byte{}, err
+	}
+	openedInfo, err := file.Stat()
+	if err != nil {
+		file.Close()
+		delete(m.fileHashCache, path)
+		return [32]byte{}, err
+	}
+	if !openedInfo.Mode().IsRegular() {
+		file.Close()
+		delete(m.fileHashCache, path)
+		return [32]byte{}, fmt.Errorf("not a regular file: %s", filepath.Base(path))
+	}
+	hasher := sha256.New()
+	_, err = io.Copy(hasher, file)
+	file.Close()
+	if err != nil {
+		delete(m.fileHashCache, path)
+		return [32]byte{}, err
+	}
+	var digest [32]byte
+	copy(digest[:], hasher.Sum(nil))
+	if m.fileHashCache == nil {
+		m.fileHashCache = make(map[string]cachedFileHash, 6)
+	} else if len(m.fileHashCache) >= 32 {
+		clear(m.fileHashCache)
+	}
+	m.fileHashCache[path] = cachedFileHash{
+		size:    openedInfo.Size(),
+		modTime: openedInfo.ModTime(),
+		digest:  digest,
+	}
+	return digest, nil
 }
 
-func (m *Manager) Status(directory string) State {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	state := State{Phase: "idle"}
-	state.Installed, state.InstallStatus, state.InstallError = installation(directory)
-	if state.Installed {
-		if data, err := os.ReadFile(filepath.Join(directory, "version.dll")); err == nil && len(data) > proxyFooterSize {
-			digest := sha256.Sum256(data[:len(data)-proxyFooterSize])
-			state.ProxyVersion = hex.EncodeToString(digest[:6])
+func (m *Manager) targetHashesMatch(directory string, cfg *proxyConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	for i, name := range proxyFiles {
+		digest, err := m.cachedFileSHA256(filepath.Join(directory, name))
+		if err != nil || digest != cfg.Hashes[i] {
+			return false
 		}
 	}
-	pid, err := findEngine(directory)
-	state.Running, state.PID = pid != 0, pid
-	if pid != 0 {
-		readStandalone(pid, &state)
-	}
-	if err != nil {
-		state.Error = err.Error()
-	}
-	return state
+	return true
 }
 
-var kernel = windows.NewLazySystemDLL("kernel32.dll")
+// evaluateInstallation inspects version.dll in a single bounded read and checks
+// whether the installed footer hashes still match the target Engine DJ/Qt binaries.
+// Caller must hold m.mu.
+func (m *Manager) evaluateInstallation(directory string) installInspection {
+	insp := inspectInstallation(directory)
+	if insp.Installed && insp.Status == "installed" && insp.Config != nil {
+		if !m.targetHashesMatch(directory, insp.Config) {
+			insp.Status = "outdated"
+		}
+	}
+	return insp
+}
 
 func nativeError(code uint64) error {
 	switch code {
