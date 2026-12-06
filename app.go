@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,21 +31,35 @@ import (
 	"EngineTools/internal/update"
 )
 
+// ErrCancelled is returned when a user cancels an in-app confirmation or file picker.
+var ErrCancelled = errors.New("cancelled")
+
 type App struct {
-	confirmationMu     sync.Mutex
-	confirmationNext   uint32
-	confirmations      map[uint32]chan bool
-	closing            bool
-	daily              *logs.Daily
-	logsMu             sync.Mutex
-	syncTagsMu         sync.Mutex
-	cache              *uifix.Manager
+	confirmationMu   sync.Mutex
+	confirmationNext uint32
+	confirmations    map[uint32]chan bool
+	closing          bool
+
+	daily  *logs.Daily
+	logsMu sync.Mutex
+
+	stateMu     sync.RWMutex
+	detectMu    sync.Mutex
+	dbOpMu      sync.Mutex
+	audioOpMu   sync.Mutex
+	installOpMu sync.Mutex
+	usbOpMu     sync.Mutex
+
+	cache *uifix.Manager
+
 	ctx                context.Context
+	cancel             context.CancelFunc
 	lang               i18n.Lang
 	Logs               []string
 	InstallPath        string
 	EngineVersion      string
 	WindowsVersion     string
+	ACPValue           string
 	UTF8Enabled        bool
 	ManifestConfigured bool
 	IsAdmin            bool
@@ -80,22 +95,124 @@ type DriveInfo struct {
 	TrackCount int    `json:"trackCount"`
 }
 
+func validateLanguage(lang string) (i18n.Lang, error) {
+	parsed, ok := i18n.ParseLang(lang)
+	if !ok {
+		return "", fmt.Errorf("unknown language: %q", lang)
+	}
+	return parsed, nil
+}
+
 func NewApp() *App {
 	lang := i18n.DetectLang()
 	if settings, err := storage.ReadSettings(); err == nil && settings.Language != "" {
-		lang = i18n.Lang(settings.Language)
+		if parsed, ok := i18n.ParseLang(settings.Language); ok {
+			lang = parsed
+		}
 	}
 	return &App{
 		daily:   logs.New(storage.Path("Log")),
+		cache:   uifix.New(),
 		lang:    lang,
 		Logs:    []string{},
-		IsAdmin: checkIsAdmin(),
+		IsAdmin: isAdmin(),
 	}
 }
 
+func (a *App) getContext() context.Context {
+	a.stateMu.RLock()
+	ctx := a.ctx
+	a.stateMu.RUnlock()
+	return ctx
+}
+
+func (a *App) getLang() i18n.Lang {
+	a.stateMu.RLock()
+	lang := a.lang
+	a.stateMu.RUnlock()
+	return lang
+}
+
+func (a *App) getMessages() i18n.Messages {
+	return i18n.Get(a.getLang())
+}
+
+func (a *App) getInstallPath() string {
+	a.stateMu.RLock()
+	p := a.InstallPath
+	a.stateMu.RUnlock()
+	return p
+}
+
+func (a *App) getDBPath() string {
+	a.stateMu.RLock()
+	p := a.DBPath
+	a.stateMu.RUnlock()
+	return p
+}
+
+func (a *App) resolveLibraryPath(explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	if active := a.getDBPath(); active != "" {
+		return active
+	}
+	if resolved, err := database.ResolveLibrary(); err == nil {
+		return resolved
+	}
+	return ""
+}
+
+func (a *App) dbTargetArgs(explicit ...string) []string {
+	if len(explicit) > 0 {
+		if trimmed := strings.TrimSpace(explicit[0]); trimmed != "" {
+			return []string{trimmed}
+		}
+	}
+	if active := a.getDBPath(); active != "" {
+		return []string{active}
+	}
+	return nil
+}
+
+func canEmitEvents(ctx context.Context) bool {
+	return ctx != nil && ctx.Err() == nil && ctx.Value("events") != nil
+}
+
+func (a *App) emitEvent(eventName string, optionalData ...interface{}) {
+	ctx := a.getContext()
+	if canEmitEvents(ctx) {
+		wailsRuntime.EventsEmit(ctx, eventName, optionalData...)
+	}
+}
+
+func (a *App) busyError() error {
+	return errors.New(a.getMessages().OperationBusyError)
+}
+
+func (a *App) initContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	appCtx, cancel := context.WithCancel(ctx)
+	a.stateMu.Lock()
+	prevCancel := a.cancel
+	a.ctx = appCtx
+	a.cancel = cancel
+	if a.cache == nil {
+		a.cache = uifix.New()
+	}
+	a.stateMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	return appCtx
+}
+
 func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
-	a.cache = uifix.New()
+	a.initContext(ctx)
+
 	a.log("EngineTools started")
 	go a.detectStatus()
 	go a.watchDrives()
@@ -106,6 +223,10 @@ func (a *App) startup(ctx context.Context) {
 // whenever it changes (e.g. a USB stick is inserted or removed), so the
 // Engine Library on external drives is picked up automatically.
 func (a *App) watchDrives() {
+	ctx := a.getContext()
+	if ctx == nil {
+		return
+	}
 	last := getLogicalDrives()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -117,7 +238,7 @@ func (a *App) watchDrives() {
 				last = current
 				a.detectStatus()
 			}
-		case <-a.ctx.Done():
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -133,14 +254,37 @@ func getLogicalDrives() uint32 {
 	return mask
 }
 
+// isLocalAbsPath verifies p is non-empty, absolute, and not a UNC/device path.
+func isLocalAbsPath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) ||
+		strings.HasPrefix(trimmed, `\/`) || strings.HasPrefix(trimmed, `/\`) {
+		return false
+	}
+	return filepath.IsAbs(trimmed)
+}
+
+// enginePrimeCacheDir resolves Engine DJ's QML/pipeline cache directory under
+// LOCALAPPDATA, rejecting empty or non-absolute LOCALAPPDATA values.
+func enginePrimeCacheDir() (string, error) {
+	localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if !isLocalAbsPath(localAppData) {
+		return "", fmt.Errorf("LOCALAPPDATA is unset or not an absolute local path: %q", localAppData)
+	}
+	return filepath.Join(filepath.Clean(localAppData), "AIR Music Technology", "EnginePrime", "cache"), nil
+}
+
 // findStemsProcessorDir locates the EnginePrime bin directory that contains
 // stems-processor.exe. Returns the directory and true if found.
 func findStemsProcessorDir() (string, bool) {
-	localAppData := os.Getenv("LOCALAPPDATA")
-	if localAppData == "" {
+	localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if !isLocalAbsPath(localAppData) {
 		return "", false
 	}
-	binDir := filepath.Join(localAppData, "AIR Music Technology", "EnginePrime", "bin")
+	binDir := filepath.Join(filepath.Clean(localAppData), "AIR Music Technology", "EnginePrime", "bin")
 	exePath := filepath.Join(binDir, "stems-processor.exe")
 	if _, err := os.Stat(exePath); err != nil {
 		return "", false
@@ -154,21 +298,18 @@ func (a *App) log(msg string) {
 
 func (a *App) logAt(source, msg string, at time.Time) {
 	a.logsMu.Lock()
-	defer a.logsMu.Unlock()
 	entry, err := a.daily.Write(source, msg, at)
 	a.Logs = append(a.Logs, entry)
 	if len(a.Logs) > 2000 {
 		a.Logs = slices.Clone(a.Logs[len(a.Logs)-2000:])
 	}
-	if a.ctx != nil {
-		wailsRuntime.EventsEmit(a.ctx, "log", entry)
-	}
+	a.logsMu.Unlock()
+
+	a.emitEvent("log", entry)
 	if err != nil {
 		failure := "Log write failed: " + err.Error()
 		fmt.Fprintln(os.Stderr, failure)
-		if a.ctx != nil {
-			wailsRuntime.EventsEmit(a.ctx, "log", failure)
-		}
+		a.emitEvent("log", failure)
 	}
 }
 
@@ -179,26 +320,33 @@ func (a *App) WriteFrontendLog(message string) {
 func (a *App) GetLogEntries() []string {
 	a.logsMu.Lock()
 	defer a.logsMu.Unlock()
+	if a.Logs == nil {
+		return []string{}
+	}
 	return slices.Clone(a.Logs)
 }
 
 func (a *App) watchCacheLogs() {
+	ctx := a.getContext()
+	if ctx == nil {
+		return
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	lastState := ""
 	for {
 		select {
-		case <-a.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			directory, err := registry.FindEngineDJInstallPath()
-			if err != nil {
+			directory := a.getInstallPath()
+			if directory == "" {
 				continue
 			}
 			state := a.cache.Status(directory)
 			signature := fmt.Sprintf("%d/%t/%s/%s/%s", state.PID, state.Active, state.InstallStatus, state.Error, state.InstallError)
 			if signature != lastState {
-				a.logAt("uifix", fmt.Sprintf("状态 PID=%d running=%t active=%t installation=%s error=%q installError=%q", state.PID, state.Running, state.Active, state.InstallStatus, state.Error, state.InstallError), time.Time{})
+				a.logAt("uifix", fmt.Sprintf("status PID=%d running=%t active=%t installation=%s error=%q installError=%q", state.PID, state.Running, state.Active, state.InstallStatus, state.Error, state.InstallError), time.Time{})
 				lastState = signature
 			}
 			if !state.Running {
@@ -206,64 +354,149 @@ func (a *App) watchCacheLogs() {
 			}
 			records, dropped := a.cache.DrainFallbacks(state.PID)
 			if dropped > 0 {
-				a.logAt("uifix", fmt.Sprintf("回退诊断缓冲区已覆盖 %d 条旧记录", dropped), time.Time{})
+				a.logAt("uifix", fmt.Sprintf("fallback diagnostic buffer overwrote %d older records", dropped), time.Time{})
 			}
 			for _, record := range records {
-				kind := "回退"
+				kind := "fallback"
 				if record.ExcludedFromStats {
-					kind = "空接口查询"
+					kind = "empty-interface"
 				}
-				a.logAt("uifix", fmt.Sprintf("%s PID=%d seq=%d 原因=%s 接口=%q 调用位置=0x%x", kind, state.PID, record.Sequence, record.Reason, record.Interface, record.Caller), record.At)
+				a.logAt("uifix", fmt.Sprintf("%s PID=%d seq=%d reason=%s interface=%q caller=0x%x", kind, state.PID, record.Sequence, record.Reason, record.Interface, record.Caller), record.At)
 			}
 		}
 	}
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	a.stateMu.Lock()
+	cancel := a.cancel
+	a.cancel = nil
+	a.stateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	a.cancelConfirmations()
 	a.log("EngineTools stopped")
 }
 
 func (a *App) setProgress(value float64) {
+	a.stateMu.Lock()
 	a.Progress = value
-	wailsRuntime.EventsEmit(a.ctx, "progress", value)
+	ctx := a.ctx
+	a.stateMu.Unlock()
+	if canEmitEvents(ctx) {
+		wailsRuntime.EventsEmit(ctx, "progress", value)
+	}
+}
+
+func detectManifestConfigured(installPath string, stemsDetected bool, stemsPath string) bool {
+	manifestOK, _ := registry.GetPreferExternalManifest()
+	if installPath == "" {
+		return false
+	}
+	manifestOK = manifestOK && manifest.ManifestExists(installPath)
+	if stemsDetected && stemsPath != "" {
+		manifestOK = manifestOK && manifest.ManifestExists(stemsPath)
+	}
+	return manifestOK
+}
+
+// ensureEngineDJStopped checks for running Engine DJ executables inside
+// InstallPath, optionally asks the user to confirm termination, terminates
+// each process via process.KillProcessAndWait, and fails fast if any process
+// cannot be terminated or remains running.
+func (a *App) ensureEngineDJStopped(requireConfirm bool) error {
+	installPath := a.getInstallPath()
+	if installPath == "" {
+		return nil
+	}
+
+	msgs := a.getMessages()
+	running, err := process.FindRunningExesInDir(installPath)
+	if err != nil {
+		a.log(fmt.Sprintf("Error checking running processes: %v", err))
+		return fmt.Errorf("failed to inspect running Engine DJ processes: %w", err)
+	}
+	if len(running) == 0 {
+		return nil
+	}
+
+	if requireConfirm {
+		names := make([]string, 0, len(running))
+		for _, p := range running {
+			names = append(names, fmt.Sprintf("%s (PID: %d)", p.Name, p.PID))
+		}
+		confirmMsg := fmt.Sprintf(msgs.ProcessRunningMessage, strings.Join(names, "\n"))
+		if !a.confirm(msgs.ProcessRunningTitle, confirmMsg) {
+			a.log("User cancelled process termination")
+			return ErrCancelled
+		}
+	}
+
+	a.log(msgs.KillingProcesses)
+	var killErrs []string
+	for _, p := range running {
+		if err := process.KillProcessAndWait(p.PID, 5*time.Second); err != nil {
+			a.log(fmt.Sprintf("Failed to kill %s (PID: %d): %v", p.Name, p.PID, err))
+			killErrs = append(killErrs, fmt.Sprintf("%s (PID %d): %v", p.Name, p.PID, err))
+		} else {
+			a.log(fmt.Sprintf("Killed %s (PID: %d)", p.Name, p.PID))
+		}
+	}
+	if len(killErrs) > 0 {
+		return fmt.Errorf("failed to terminate Engine DJ process(es): %s", strings.Join(killErrs, "; "))
+	}
+
+	remaining, err := process.FindRunningExesInDir(installPath)
+	if err != nil {
+		return fmt.Errorf("failed to verify Engine DJ processes exited: %w", err)
+	}
+	if len(remaining) > 0 {
+		names := make([]string, 0, len(remaining))
+		for _, p := range remaining {
+			names = append(names, fmt.Sprintf("%s (PID: %d)", p.Name, p.PID))
+		}
+		return fmt.Errorf("Engine DJ process(es) still running: %s", strings.Join(names, ", "))
+	}
+	return nil
 }
 
 func (a *App) detectStatus() {
-	msgs := i18n.Get(a.lang)
+	a.detectMu.Lock()
+	defer a.detectMu.Unlock()
+
+	msgs := a.getMessages()
 
 	a.log(msgs.StatusChecking)
 	a.setProgress(0.05)
 
-	a.WindowsVersion = registry.GetWindowsVersion()
-	a.log(fmt.Sprintf("%s: %s", msgs.WindowsVersionLabel, a.WindowsVersion))
+	winVer := registry.GetWindowsVersion()
+	a.log(fmt.Sprintf("%s: %s", msgs.WindowsVersionLabel, winVer))
 	a.setProgress(0.15)
 
-	path, err := registry.FindEngineDJInstallPath()
+	installPath, engineVersion, err := registry.FindEngineDJInstallPathWithVersion()
 	if err != nil {
-		a.InstallPath = ""
-		a.EngineVersion = ""
+		installPath = ""
+		engineVersion = ""
 		a.log(msgs.InstallPathNotFound)
 	} else {
-		a.InstallPath = path
-		a.EngineVersion = registry.GetEngineDJVersion()
-		if a.EngineVersion == "" {
-			a.EngineVersion = registry.FindEngineDJVersionFromPath(path)
+		if engineVersion == "" {
+			engineVersion = registry.FindEngineDJVersionFromPath(installPath)
 		}
-		if a.EngineVersion != "" {
-			a.log(fmt.Sprintf("%s: %s (v%s)", msgs.InstallPathLabel, path, a.EngineVersion))
+		if engineVersion != "" {
+			a.log(fmt.Sprintf("%s: %s (v%s)", msgs.InstallPathLabel, installPath, engineVersion))
 		} else {
-			a.log(fmt.Sprintf("%s: %s", msgs.InstallPathLabel, path))
+			a.log(fmt.Sprintf("%s: %s", msgs.InstallPathLabel, installPath))
 		}
 	}
 	a.setProgress(0.35)
 
-	utf8Enabled, acpValue, err := registry.IsUTF8Enabled()
-	if err != nil {
-		a.UTF8Enabled = false
-		a.log(fmt.Sprintf("%s: %s", msgs.UTF8StatusLabel, err.Error()))
+	utf8Enabled, acpValue, utf8Err := registry.IsUTF8Enabled()
+	if utf8Err != nil {
+		utf8Enabled = false
+		acpValue = ""
+		a.log(fmt.Sprintf("%s: %s", msgs.UTF8StatusLabel, utf8Err.Error()))
 	} else {
-		a.UTF8Enabled = utf8Enabled
 		if utf8Enabled {
 			a.log(fmt.Sprintf("%s: %s (ACP=%s)", msgs.UTF8StatusLabel, msgs.UTF8Enabled, acpValue))
 		} else {
@@ -272,32 +505,37 @@ func (a *App) detectStatus() {
 	}
 	a.setProgress(0.65)
 
-	a.StemsPath, a.StemsDetected = findStemsProcessorDir()
-	if a.StemsDetected {
-		a.log(fmt.Sprintf("%s: %s", msgs.StemsStatusLabel, a.StemsPath))
+	stemsPath, stemsDetected := findStemsProcessorDir()
+	if stemsDetected {
+		a.log(fmt.Sprintf("%s: %s", msgs.StemsStatusLabel, stemsPath))
 	} else {
 		a.log(fmt.Sprintf("%s: %s", msgs.StemsStatusLabel, msgs.StemsNotFound))
 	}
 
-	manifestOK, _ := registry.GetPreferExternalManifest()
-	if a.InstallPath != "" {
-		manifestOK = manifestOK && manifest.ManifestExists(a.InstallPath)
-	}
-	if a.StemsDetected {
-		manifestOK = manifestOK && manifest.ManifestExists(a.StemsPath)
-	}
+	manifestOK := detectManifestConfigured(installPath, stemsDetected, stemsPath)
+
 	dbPath, dbErr := database.ResolveLibrary()
-	a.DBPath = ""
-	a.DBDetected = false
+	dbDetected := false
 	if dbErr == nil && dbPath != "" {
-		a.DBPath = dbPath
-		a.DBDetected = true
+		dbDetected = true
 		a.log(fmt.Sprintf("%s: %s", msgs.DBLibraryPathLabel, dbPath))
 	} else {
+		dbPath = ""
 		a.log(fmt.Sprintf("%s: %s", msgs.DBLibraryPathLabel, msgs.DBLibraryNotFound))
 	}
 
+	a.stateMu.Lock()
+	a.WindowsVersion = winVer
+	a.InstallPath = installPath
+	a.EngineVersion = engineVersion
+	a.UTF8Enabled = utf8Enabled
+	a.ACPValue = acpValue
+	a.StemsPath = stemsPath
+	a.StemsDetected = stemsDetected
 	a.ManifestConfigured = manifestOK
+	a.DBPath = dbPath
+	a.DBDetected = dbDetected
+	a.stateMu.Unlock()
 
 	statusLabel := msgs.ManifestNotExists
 	if manifestOK {
@@ -306,16 +544,26 @@ func (a *App) detectStatus() {
 	a.log(fmt.Sprintf("%s: %s", msgs.ManifestStatusLabel, statusLabel))
 	a.setProgress(1.0)
 
-	wailsRuntime.EventsEmit(a.ctx, "statusUpdate", a.GetStatus())
+	a.emitEvent("statusUpdate", a.GetStatus())
 }
 
 func (a *App) GetStatus() StatusInfo {
-	var procs []ProcessItem
-	var running []process.ProcessInfo
+	a.stateMu.RLock()
+	installPath := a.InstallPath
+	engineVersion := a.EngineVersion
+	windowsVersion := a.WindowsVersion
+	utf8Enabled := a.UTF8Enabled
+	acpValue := a.ACPValue
+	manifestConfigured := a.ManifestConfigured
+	isAdminFlag := a.IsAdmin
+	stemsDetected := a.StemsDetected
+	dbDetected := a.DBDetected
+	dbPath := a.DBPath
+	a.stateMu.RUnlock()
 
-	if a.InstallPath != "" {
-		var err error
-		running, err = process.FindRunningExesInDir(a.InstallPath)
+	procs := []ProcessItem{}
+	if installPath != "" {
+		running, err := process.FindRunningExesInDir(installPath)
 		if err == nil {
 			for _, p := range running {
 				procs = append(procs, ProcessItem{
@@ -326,171 +574,150 @@ func (a *App) GetStatus() StatusInfo {
 		}
 	}
 
-	acpValue := ""
-	if a.UTF8Enabled {
-		acpValue = "65001"
-	} else {
-		acpValue = "936"
-	}
-
 	return StatusInfo{
-		InstallPath:        a.InstallPath,
-		EngineVersion:      a.EngineVersion,
-		WindowsVersion:     a.WindowsVersion,
-		UTF8Enabled:        a.UTF8Enabled,
+		InstallPath:        installPath,
+		EngineVersion:      engineVersion,
+		WindowsVersion:     windowsVersion,
+		UTF8Enabled:        utf8Enabled,
 		ACPValue:           acpValue,
-		ManifestConfigured: a.ManifestConfigured,
-		IsAdmin:            a.IsAdmin,
-		StemsDetected:      a.StemsDetected,
-		DBDetected:         a.DBDetected,
-		DBPath:             a.DBPath,
-		ProcessRunning:     len(running) > 0,
+		ManifestConfigured: manifestConfigured,
+		IsAdmin:            isAdminFlag,
+		StemsDetected:      stemsDetected,
+		DBDetected:         dbDetected,
+		DBPath:             dbPath,
+		ProcessRunning:     len(procs) > 0,
 		RunningProcesses:   procs,
 	}
 }
 
 func (a *App) Refresh() StatusInfo {
-	go a.detectStatus()
+	a.detectStatus()
 	return a.GetStatus()
 }
 
-func (a *App) FixUnicodeIssues() string {
-	msgs := i18n.Get(a.lang)
+func (a *App) FixUnicodeIssues() error {
+	if !a.installOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.installOpMu.Unlock()
 
-	if a.InstallPath == "" {
+	msgs := a.getMessages()
+	a.stateMu.RLock()
+	installPath := a.InstallPath
+	stemsDetected := a.StemsDetected
+	stemsPath := a.StemsPath
+	a.stateMu.RUnlock()
+
+	if installPath == "" {
 		a.log(msgs.InstallPathNotFound)
-		return msgs.InstallPathNotFound
+		return errors.New(msgs.InstallPathNotFound)
 	}
 
 	a.setProgress(0)
 	a.log(msgs.Checking + "...")
 
-	running, err := process.FindRunningExesInDir(a.InstallPath)
-	if err != nil {
-		a.log(fmt.Sprintf("Error checking processes: %v", err))
-	}
-
-	if len(running) > 0 {
-		var names []string
-		for _, p := range running {
-			names = append(names, fmt.Sprintf("%s (PID: %d)", p.Name, p.PID))
-		}
-
-		confirmMsg := fmt.Sprintf(msgs.ProcessRunningMessage, strings.Join(names, "\n"))
-		if !a.confirm(msgs.ProcessRunningTitle, confirmMsg) {
-			a.log("User cancelled process termination")
-			return "cancelled"
-		}
-
-		a.log(msgs.KillingProcesses)
-		for _, p := range running {
-			if err := process.KillProcess(p.PID); err != nil {
-				a.log(fmt.Sprintf("Failed to kill %s: %v", p.Name, err))
-			} else {
-				a.log(fmt.Sprintf("Killed %s (PID: %d)", p.Name, p.PID))
-			}
-		}
-
-		time.Sleep(2 * time.Second)
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return err
 	}
 	a.setProgress(0.3)
 
-	exes, err := manifest.ListExes(a.InstallPath)
+	exes, err := manifest.ListExes(installPath)
 	if err != nil || len(exes) == 0 {
 		a.log(msgs.ExeNotFound)
-		return msgs.ExeNotFound
+		if err != nil {
+			return fmt.Errorf("%s: %w", msgs.ExeNotFound, err)
+		}
+		return errors.New(msgs.ExeNotFound)
 	}
 
 	a.log(msgs.WritingManifest)
-	count, err := manifest.WriteManifest(a.InstallPath)
+	count, err := manifest.WriteManifest(installPath)
 	if err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.ManifestWriteError, err))
-		return msgs.ManifestWriteError
+		return fmt.Errorf("%s: %w", msgs.ManifestWriteError, err)
 	}
 	a.log(fmt.Sprintf("%s (%d)", msgs.ManifestWritten, count))
 
-	if a.StemsDetected && a.StemsPath != "" {
-		stemsCount, err := manifest.WriteManifest(a.StemsPath)
+	if stemsDetected && stemsPath != "" {
+		stemsCount, err := manifest.WriteManifest(stemsPath)
 		if err != nil {
-			a.log(fmt.Sprintf("%s: %v", msgs.ManifestWriteError, err))
-		} else {
-			a.log(fmt.Sprintf("%s: STEM (%d)", msgs.ManifestWritten, stemsCount))
+			a.log(fmt.Sprintf("%s (STEM): %v", msgs.ManifestWriteError, err))
+			return fmt.Errorf("%s (STEM): %w", msgs.ManifestWriteError, err)
 		}
+		a.log(fmt.Sprintf("%s: STEM (%d)", msgs.ManifestWritten, stemsCount))
 	}
 	a.setProgress(0.6)
 
 	a.log(msgs.WritingRegistry)
 	if err := registry.SetPreferExternalManifest(); err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.RegistryWriteError, err))
-		return msgs.RegistryWriteError
+		return fmt.Errorf("%s: %w", msgs.RegistryWriteError, err)
 	}
 	a.log(msgs.RegistryWritten)
 	a.setProgress(0.8)
 
 	a.log(msgs.RefreshingSystem)
-	process.RefreshSystemSettings()
+	if err := process.RefreshSystemSettings(); err != nil {
+		a.log(fmt.Sprintf("RefreshSystemSettings warning: %v", err))
+	}
 	a.log(msgs.SystemRefreshed)
 	a.setProgress(1.0)
 
 	a.log(msgs.FixCompleteTip)
-	a.ManifestConfigured = true
+	manifestOK := detectManifestConfigured(installPath, stemsDetected, stemsPath)
+	a.stateMu.Lock()
+	a.ManifestConfigured = manifestOK
+	a.stateMu.Unlock()
 
-	wailsRuntime.EventsEmit(a.ctx, "statusUpdate", a.GetStatus())
-
-	return "ok"
+	a.emitEvent("statusUpdate", a.GetStatus())
+	return nil
 }
 
-// RestoreUnicodeFix reverts the Unicode fix: removes the .manifest files and resets
-// the PreferExternalManifest registry value.
-func (a *App) RestoreUnicodeFix() string {
-	msgs := i18n.Get(a.lang)
+// RestoreUnicodeFix reverts the Unicode fix: removes EngineTools-managed .manifest
+// files and resets the PreferExternalManifest registry value.
+func (a *App) RestoreUnicodeFix() error {
+	if !a.installOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.installOpMu.Unlock()
+
+	msgs := a.getMessages()
 
 	if !a.confirm(msgs.RestoreConfirmTitle, msgs.RestoreConfirmMessage) {
 		a.log("User cancelled restore")
-		return "cancelled"
+		return ErrCancelled
 	}
+
+	a.stateMu.RLock()
+	installPath := a.InstallPath
+	stemsDetected := a.StemsDetected
+	stemsPath := a.StemsPath
+	a.stateMu.RUnlock()
 
 	a.setProgress(0)
 	a.log(msgs.Checking + "...")
 
-	if a.InstallPath != "" {
-		running, _ := process.FindRunningExesInDir(a.InstallPath)
-		if len(running) > 0 {
-			var names []string
-			for _, p := range running {
-				names = append(names, fmt.Sprintf("%s (PID: %d)", p.Name, p.PID))
-			}
-			confirmMsg := fmt.Sprintf(msgs.ProcessRunningMessage, strings.Join(names, "\n"))
-			if !a.confirm(msgs.ProcessRunningTitle, confirmMsg) {
-				a.log("User cancelled process termination")
-				return "cancelled"
-			}
-			a.log(msgs.KillingProcesses)
-			for _, p := range running {
-				if err := process.KillProcess(p.PID); err != nil {
-					a.log(fmt.Sprintf("Failed to kill %s: %v", p.Name, err))
-				} else {
-					a.log(fmt.Sprintf("Killed %s (PID: %d)", p.Name, p.PID))
-				}
-			}
-			time.Sleep(2 * time.Second)
-		}
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return err
 	}
 	a.setProgress(0.3)
 
+	var opErrs []error
 	a.log(msgs.DeletingManifests)
-	if a.InstallPath != "" {
-		count, err := manifest.DeleteManifests(a.InstallPath)
+	if installPath != "" {
+		count, err := manifest.DeleteManifests(installPath)
 		if err != nil {
 			a.log(fmt.Sprintf("%s: %v", msgs.FixFailed, err))
+			opErrs = append(opErrs, fmt.Errorf("delete manifests (%s): %w", installPath, err))
 		} else {
 			a.log(fmt.Sprintf("%s (%d)", msgs.ManifestsDeleted, count))
 		}
 	}
-	if a.StemsDetected && a.StemsPath != "" {
-		stemsCount, err := manifest.DeleteManifests(a.StemsPath)
+	if stemsDetected && stemsPath != "" {
+		stemsCount, err := manifest.DeleteManifests(stemsPath)
 		if err != nil {
-			a.log(fmt.Sprintf("%s: %v", msgs.FixFailed, err))
+			a.log(fmt.Sprintf("%s (STEM): %v", msgs.FixFailed, err))
+			opErrs = append(opErrs, fmt.Errorf("delete STEM manifests (%s): %w", stemsPath, err))
 		} else {
 			a.log(fmt.Sprintf("%s: STEM (%d)", msgs.ManifestsDeleted, stemsCount))
 		}
@@ -500,215 +727,283 @@ func (a *App) RestoreUnicodeFix() string {
 	a.log(msgs.DeletingRegistry)
 	if err := registry.DeletePreferExternalManifest(); err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.RegistryWriteError, err))
-		return msgs.FixFailed
+		opErrs = append(opErrs, fmt.Errorf("%s: %w", msgs.RegistryWriteError, err))
+	} else {
+		a.log(msgs.RegistryDeleted)
 	}
-	a.log(msgs.RegistryDeleted)
 	a.setProgress(0.8)
 
 	a.log(msgs.RefreshingSystem)
-	process.RefreshSystemSettings()
+	if err := process.RefreshSystemSettings(); err != nil {
+		a.log(fmt.Sprintf("RefreshSystemSettings warning: %v", err))
+	}
 	a.log(msgs.SystemRefreshed)
 	a.setProgress(1.0)
 
+	manifestOK := detectManifestConfigured(installPath, stemsDetected, stemsPath)
+	a.stateMu.Lock()
+	a.ManifestConfigured = manifestOK
+	a.stateMu.Unlock()
+
+	a.emitEvent("statusUpdate", a.GetStatus())
+
+	if len(opErrs) > 0 {
+		return errors.Join(opErrs...)
+	}
+
 	a.log(msgs.RestoreCompleteTip)
-	a.ManifestConfigured = false
-
-	wailsRuntime.EventsEmit(a.ctx, "statusUpdate", a.GetStatus())
-
-	return "ok"
+	return nil
 }
 
-// BackupDatabase copies the Engine Library m.db into the backup folder, with an
-// optional note.
-func (a *App) BackupDatabase(note string) string {
-	msgs := i18n.Get(a.lang)
+// BackupDatabase backs up the active Engine Library m.db into the backup folder,
+// with an optional note, and returns the resulting backup file path.
+func (a *App) BackupDatabase(note string) (string, error) {
+	if !a.dbOpMu.TryLock() {
+		return "", a.busyError()
+	}
+	defer a.dbOpMu.Unlock()
+
+	msgs := a.getMessages()
 	a.log(msgs.DBBackingUp)
-	path, err := database.BackupDatabase(note)
+	path, err := database.BackupDatabase(note, a.dbTargetArgs()...)
 	if err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.DBBackupError, err))
-		return ""
+		return "", err
 	}
 	a.log(fmt.Sprintf("%s: %s", msgs.DBBackupComplete, path))
-	return "ok"
+	return path, nil
 }
 
 // ListBackups returns the available database backups, newest first.
-func (a *App) ListBackups() []database.BackupInfo {
+func (a *App) ListBackups() ([]database.BackupInfo, error) {
 	backups, err := database.ListBackups()
 	if err != nil {
 		a.log(fmt.Sprintf("ListBackups error: %v", err))
-		return []database.BackupInfo{}
+		return nil, err
 	}
 	if backups == nil {
-		return []database.BackupInfo{}
+		return []database.BackupInfo{}, nil
 	}
-	return backups
+	return backups, nil
 }
 
-// RestoreDatabase restores the Engine Library from the given backup filename.
-func (a *App) RestoreDatabase(filename string) string {
-	msgs := i18n.Get(a.lang)
+// RestoreDatabase restores the active Engine Library from the given backup filename.
+func (a *App) RestoreDatabase(backupFilename string) error {
+	if !a.dbOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.dbOpMu.Unlock()
+
+	msgs := a.getMessages()
 
 	if !a.confirm(msgs.DBRestoreConfirmTitle, msgs.DBRestoreConfirmMessage) {
 		a.log("User cancelled database restore")
-		return "cancelled"
+		return ErrCancelled
 	}
 
-	if a.InstallPath != "" {
-		running, _ := process.FindRunningExesInDir(a.InstallPath)
-		if len(running) > 0 {
-			a.log(msgs.KillingProcesses)
-			for _, p := range running {
-				_ = process.KillProcess(p.PID)
-			}
-			time.Sleep(2 * time.Second)
-		}
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return err
 	}
 
 	a.log(msgs.DBRestoring)
-	if err := database.RestoreDatabase(filename); err != nil {
+	if err := database.RestoreDatabase(backupFilename, a.dbTargetArgs()...); err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.FixFailed, err))
-		return ""
+		return err
 	}
 	a.log(msgs.DBRestoreComplete)
-	return "ok"
+	return nil
 }
 
-// OptimizeDatabase runs VACUUM and REINDEX on the Engine Library.
-func (a *App) OptimizeDatabase() string {
-	msgs := i18n.Get(a.lang)
+// OptimizeDatabase runs VACUUM and REINDEX on the active Engine Library.
+func (a *App) OptimizeDatabase() error {
+	if !a.dbOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.dbOpMu.Unlock()
 
-	if a.InstallPath != "" {
-		running, _ := process.FindRunningExesInDir(a.InstallPath)
-		if len(running) > 0 {
-			a.log(msgs.KillingProcesses)
-			for _, p := range running {
-				_ = process.KillProcess(p.PID)
-			}
-			time.Sleep(2 * time.Second)
-		}
+	msgs := a.getMessages()
+
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return err
 	}
 
 	a.log(msgs.DBOptimizing)
-	if err := database.OptimizeDatabase(); err != nil {
+	if err := database.OptimizeDatabase(a.dbTargetArgs()...); err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.FixFailed, err))
-		return ""
+		return err
 	}
 	a.log(msgs.DBOptimizeComplete)
-	return "ok"
+	return nil
 }
 
-func (a *App) ListPlaylists(targetLibrary string) []database.PlaylistInfo {
-	playlists, err := database.ListPlaylists(targetLibrary)
+func (a *App) ListPlaylists(targetLibrary string) ([]database.PlaylistInfo, error) {
+	playlists, err := database.ListPlaylists(a.dbTargetArgs(targetLibrary)...)
 	if err != nil {
 		a.log(fmt.Sprintf("Playlist error: %v", err))
-		return []database.PlaylistInfo{}
+		return nil, err
 	}
-	return playlists
+	if playlists == nil {
+		return []database.PlaylistInfo{}, nil
+	}
+	return playlists, nil
 }
 
-func (a *App) GetPlaylistTracks(playlistID int) []database.TrackInfo {
-	tracks, err := database.GetPlaylistTracks(playlistID)
+func (a *App) GetPlaylistTracks(playlistID int) ([]database.TrackInfo, error) {
+	tracks, err := database.GetPlaylistTracks(playlistID, a.dbTargetArgs()...)
 	if err != nil {
 		a.log(fmt.Sprintf("Playlist tracks error: %v", err))
-		return []database.TrackInfo{}
+		return nil, err
 	}
-	return tracks
+	if tracks == nil {
+		return []database.TrackInfo{}, nil
+	}
+	return tracks, nil
 }
 
-// RepairDatabase runs integrity checks and repairs on the database.
-func (a *App) RepairDatabase() string {
-	msgs := i18n.Get(a.lang)
+// RepairDatabase runs integrity checks and repairs on the active database,
+// returning the diagnostic report on success.
+func (a *App) RepairDatabase() (string, error) {
+	if !a.dbOpMu.TryLock() {
+		return "", a.busyError()
+	}
+	defer a.dbOpMu.Unlock()
 
-	if a.InstallPath != "" {
-		running, _ := process.FindRunningExesInDir(a.InstallPath)
-		if len(running) > 0 {
-			a.log(msgs.KillingProcesses)
-			for _, p := range running {
-				_ = process.KillProcess(p.PID)
-			}
-			time.Sleep(2 * time.Second)
-		}
+	msgs := a.getMessages()
+
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return "", err
 	}
 
 	a.log(msgs.DBRepairStart)
-	report, err := database.RepairDatabase()
+	report, err := database.RepairDatabase(a.dbTargetArgs()...)
 	if err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.FixFailed, err))
-		return ""
+		if report != "" {
+			a.log(report)
+		}
+		return report, err
 	}
 	a.log(msgs.DBRepairDone)
 	a.log(report)
-	return "ok"
+	return report, nil
 }
 
 // AnalyzeLogs analyzes Engine DJ log files and returns statistics.
-func (a *App) AnalyzeLogs() *logs.LogStats {
-	a.log("正在分析日志文件...")
+func (a *App) AnalyzeLogs() (*logs.LogStats, error) {
+	a.log("Analyzing Engine DJ log files...")
 	stats, err := logs.AnalyzeLogs()
 	if err != nil {
-		a.log(fmt.Sprintf("日志分析失败: %v", err))
-		return nil
+		a.log(fmt.Sprintf("Log analysis failed: %v", err))
+		return nil, err
 	}
-	a.log(fmt.Sprintf("分析完成: %d个文件, %d条警告, %d条错误", stats.TotalFiles, stats.WarningCount, stats.ErrorCount))
-	return stats
+	a.log(fmt.Sprintf("Log analysis complete: %d files, %d warnings, %d errors", stats.TotalFiles, stats.WarningCount, stats.ErrorCount))
+	return stats, nil
 }
 
 // OpenLogsDir opens the Engine DJ logs directory in Explorer.
-func (a *App) OpenLogsDir() string {
+func (a *App) OpenLogsDir() error {
 	logsDir := logs.GetLogsDir()
-	if _, err := os.Stat(logsDir); os.IsNotExist(err) {
-		a.log("日志目录不存在")
-		return ""
+	if logsDir == "" {
+		err := errors.New("logs directory unavailable (LOCALAPPDATA is unset)")
+		a.log(err.Error())
+		return err
+	}
+	if _, err := os.Stat(logsDir); err != nil {
+		a.log(fmt.Sprintf("Logs directory not found: %v", err))
+		return err
 	}
 	if err := process.OpenDirectory(logsDir); err != nil {
 		a.log(fmt.Sprintf("Failed to open logs dir: %v", err))
-		return ""
+		return err
 	}
-	return "ok"
+	return nil
 }
 
 // CleanCache removes Engine DJ's QML and pipeline cache directories.
 // This can fix UI glitches and rendering issues after Engine DJ updates.
-func (a *App) CleanCache() string {
-	cacheDir := filepath.Join(os.Getenv("LOCALAPPDATA"), "AIR Music Technology", "EnginePrime", "cache")
-	if _, err := os.Stat(cacheDir); os.IsNotExist(err) {
-		a.log("缓存目录不存在，无需清理")
-		return "empty"
+func (a *App) CleanCache() error {
+	if !a.installOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.installOpMu.Unlock()
+
+	cacheDir, err := enginePrimeCacheDir()
+	if err != nil {
+		a.log(fmt.Sprintf("Cache directory invalid: %v", err))
+		return err
+	}
+	fi, err := os.Lstat(cacheDir)
+	if os.IsNotExist(err) {
+		a.log("Cache directory does not exist; nothing to clean")
+		return nil
+	}
+	if err != nil {
+		a.log(fmt.Sprintf("Failed to stat cache directory: %v", err))
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		err := fmt.Errorf("cache path is not a regular directory: %s", cacheDir)
+		a.log(err.Error())
+		return err
 	}
 
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		a.log(fmt.Sprintf("读取缓存目录失败: %v", err))
-		return ""
+		a.log(fmt.Sprintf("Failed to read cache directory: %v", err))
+		return err
+	}
+	if len(entries) == 0 {
+		a.log("Cache directory is already empty")
+		return nil
+	}
+
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return err
+	}
+
+	entries, err = os.ReadDir(cacheDir)
+	if err != nil {
+		a.log(fmt.Sprintf("Failed to read cache directory: %v", err))
+		return err
 	}
 
 	totalRemoved := 0
+	var removeErrs []error
 	for _, entry := range entries {
 		entryPath := filepath.Join(cacheDir, entry.Name())
 		if entry.IsDir() {
 			if err := os.RemoveAll(entryPath); err != nil {
-				a.log(fmt.Sprintf("删除 %s 失败: %v", entry.Name(), err))
+				a.log(fmt.Sprintf("Failed to remove cache dir %s: %v", entry.Name(), err))
+				removeErrs = append(removeErrs, fmt.Errorf("remove %s: %w", entry.Name(), err))
 				continue
 			}
 		} else {
 			if err := os.Remove(entryPath); err != nil {
-				a.log(fmt.Sprintf("删除 %s 失败: %v", entry.Name(), err))
+				a.log(fmt.Sprintf("Failed to remove cache file %s: %v", entry.Name(), err))
+				removeErrs = append(removeErrs, fmt.Errorf("remove %s: %w", entry.Name(), err))
 				continue
 			}
 		}
 		totalRemoved++
 	}
 
-	a.log(fmt.Sprintf("已清理 %d 个缓存项", totalRemoved))
-	return "ok"
+	if len(removeErrs) > 0 {
+		a.log(fmt.Sprintf("Cleaned %d cache item(s) with %d error(s)", totalRemoved, len(removeErrs)))
+		return fmt.Errorf("failed to remove %d cache item(s): %w", len(removeErrs), errors.Join(removeErrs...))
+	}
+
+	a.log(fmt.Sprintf("Cleaned %d cache item(s)", totalRemoved))
+	return nil
 }
 
 // GetCacheSize returns the size of the Engine DJ cache directory in bytes.
 func (a *App) GetCacheSize() int64 {
-	cacheDir := filepath.Join(os.Getenv("LOCALAPPDATA"), "AIR Music Technology", "EnginePrime", "cache")
+	cacheDir, err := enginePrimeCacheDir()
+	if err != nil {
+		return 0
+	}
 	var totalSize int64
-	filepath.Walk(cacheDir, func(path string, info os.FileInfo, err error) error {
+	_ = filepath.Walk(cacheDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -720,119 +1015,140 @@ func (a *App) GetCacheSize() int64 {
 	return totalSize
 }
 
-// ScanMSIOrphans scans the registry for orphaned MSI installer products.
-func (a *App) ScanMSIOrphans() []msi.OrphanedMSI {
-	msgs := i18n.Get(a.lang)
+// ScanMSIOrphans scans the registry for orphaned Engine DJ MSI installer products.
+func (a *App) ScanMSIOrphans() ([]msi.OrphanedMSI, error) {
+	msgs := a.getMessages()
 	a.log(msgs.MSIScanning)
 	orphans, err := msi.ScanOrphans()
 	if err != nil {
 		a.log(fmt.Sprintf("%s: %v", msgs.MSICleanError, err))
-		return []msi.OrphanedMSI{}
+		return nil, err
 	}
 	if len(orphans) == 0 {
 		a.log(msgs.MSINoOrphans)
-		return []msi.OrphanedMSI{}
+		return []msi.OrphanedMSI{}, nil
 	}
 	a.log(fmt.Sprintf(msgs.MSIFoundOrphans, len(orphans)))
-	return orphans
+	return orphans, nil
 }
 
-// CleanMSIOrphans removes the given MSI products via msizap.
-func (a *App) CleanMSIOrphans(productCodes []string) string {
-	msgs := i18n.Get(a.lang)
+// CleanMSIOrphans removes the given MSI products via msizap and returns the number
+// of cleaned products.
+func (a *App) CleanMSIOrphans(productCodes []string) (int, error) {
+	if !a.installOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.installOpMu.Unlock()
+
+	msgs := a.getMessages()
+
+	if len(productCodes) == 0 {
+		return 0, errors.New("no MSI product codes selected")
+	}
 
 	if !a.confirm(msgs.MSIConfirmTitle, msgs.MSIConfirmMessage) {
 		a.log("User cancelled MSI cleanup")
-		return "cancelled"
+		return 0, ErrCancelled
 	}
 
 	a.log(msgs.MSICleaning)
-	failed := 0
+	cleaned := 0
+	var cleanErrs []error
 	for _, code := range productCodes {
 		if err := msi.CleanOrphan(code); err != nil {
 			a.log(fmt.Sprintf("%s: %s - %v", msgs.MSICleanError, code, err))
-			failed++
+			cleanErrs = append(cleanErrs, fmt.Errorf("%s: %w", code, err))
+			continue
 		}
+		cleaned++
 	}
-	if failed > 0 {
-		return msgs.MSICleanError
+	if len(cleanErrs) > 0 {
+		return cleaned, fmt.Errorf("%s: %w", msgs.MSICleanError, errors.Join(cleanErrs...))
 	}
 	a.log(msgs.MSICleanComplete)
-	return "ok"
+	return cleaned, nil
 }
 
 func (a *App) HandleUTF8AlreadyEnabled() string {
-	msgs := i18n.Get(a.lang)
-
+	msgs := a.getMessages()
 	a.log(msgs.UTF8AlreadyEnabledTip)
 	return msgs.UTF8AlreadyEnabled + "\n" + msgs.UTF8AlreadyEnabledTip
 }
 
-func (a *App) OpenRegionSettings() string {
+func (a *App) OpenRegionSettings() error {
 	if err := process.OpenControlPanel(); err != nil {
 		a.log(fmt.Sprintf("Failed to open region settings: %v", err))
-		return err.Error()
+		return err
 	}
 	a.log("Opened region settings")
-	return ""
+	return nil
 }
 
 func (a *App) OpenRepository() {
-	wailsRuntime.BrowserOpenURL(a.ctx, "https://github.com/LaokeQwQ/EngineTools")
+	if ctx := a.getContext(); ctx != nil {
+		wailsRuntime.BrowserOpenURL(ctx, "https://github.com/LaokeQwQ/EngineTools")
+	}
 }
 
 // OpenInstallDir opens the Engine DJ install directory in Explorer.
-func (a *App) OpenInstallDir() string {
-	if a.InstallPath == "" {
-		return ""
+func (a *App) OpenInstallDir() error {
+	installPath := a.getInstallPath()
+	if installPath == "" {
+		return errors.New(a.getMessages().InstallPathNotFound)
 	}
-	if err := process.OpenDirectory(a.InstallPath); err != nil {
+	if err := process.OpenDirectory(installPath); err != nil {
 		a.log(fmt.Sprintf("Failed to open install directory: %v", err))
-		return err.Error()
+		return err
 	}
-	return ""
+	return nil
 }
 
 // OpenStemsDir opens the STEM processor directory in Explorer.
-func (a *App) OpenStemsDir() string {
-	if a.StemsPath == "" {
-		return ""
+func (a *App) OpenStemsDir() error {
+	a.stateMu.RLock()
+	stemsPath := a.StemsPath
+	a.stateMu.RUnlock()
+	if stemsPath == "" {
+		return errors.New(a.getMessages().StemsNotFound)
 	}
-	if err := process.OpenDirectory(a.StemsPath); err != nil {
+	if err := process.OpenDirectory(stemsPath); err != nil {
 		a.log(fmt.Sprintf("Failed to open STEM directory: %v", err))
-		return err.Error()
+		return err
 	}
-	return ""
+	return nil
 }
 
 // OpenDBDir opens the folder containing the Engine Library database in Explorer,
 // with the m.db file selected.
-func (a *App) OpenDBDir() string {
-	if a.DBPath == "" {
-		return ""
+func (a *App) OpenDBDir() error {
+	dbPath := a.getDBPath()
+	if dbPath == "" {
+		return errors.New(a.getMessages().DBLibraryNotFound)
 	}
-	if err := process.OpenDirectory(a.DBPath); err != nil {
+	if err := process.OpenDirectory(dbPath); err != nil {
 		a.log(fmt.Sprintf("Failed to open database directory: %v", err))
-		return err.Error()
+		return err
 	}
-	return ""
+	return nil
 }
 
-// ListDrives returns the present drive letters (e.g. ["C:", "D:"]) for the
-// database drive picker.
+// ListDrives returns the mounted drives that contain an Engine Library along
+// with each library's track count.
 func (a *App) ListDrives() []DriveInfo {
 	allDrives := database.ListDrives()
-	var result []DriveInfo
+	result := []DriveInfo{}
 
 	for _, drive := range allDrives {
-		// Check if this drive has an Engine Library
 		dbPath, err := database.FindInDrive(drive)
 		if err != nil {
-			continue // Skip drives without Engine Library
+			continue
 		}
 
-		// Count tracks in this database
-		trackCount := database.CountTracks(dbPath)
+		trackCount, err := database.CountTracks(dbPath)
+		if err != nil {
+			a.log(fmt.Sprintf("CountTracks error (%s): %v", drive, err))
+			trackCount = 0
+		}
 
 		result = append(result, DriveInfo{
 			Letter:     drive,
@@ -844,37 +1160,54 @@ func (a *App) ListDrives() []DriveInfo {
 }
 
 // SelectDrive scans the given drive for an Engine Library and, if found, pins
-// it as the active database. Returns the resolved m.db path, or "" if none was
-// found on that drive.
-func (a *App) SelectDrive(drive string) string {
-	msgs := i18n.Get(a.lang)
-	path, err := database.FindInDrive(drive)
-	if err != nil {
+// it as the active database synchronously and returns fresh StatusInfo.
+// Passing an empty drive resets back to automatic library detection.
+func (a *App) SelectDrive(drive string) (StatusInfo, error) {
+	if !a.dbOpMu.TryLock() {
+		return a.GetStatus(), a.busyError()
+	}
+	defer a.dbOpMu.Unlock()
+
+	msgs := a.getMessages()
+	trimmed := strings.TrimSpace(drive)
+	if trimmed == "" {
 		database.ClearLibraryPath()
-		a.log(fmt.Sprintf("%s: %s", msgs.DBLibraryNotFound, drive))
-		go a.detectStatus()
-		return ""
+		a.detectStatus()
+		return a.GetStatus(), nil
+	}
+
+	path, err := database.FindInDrive(trimmed)
+	if err != nil {
+		a.log(fmt.Sprintf("%s: %s (%v)", msgs.DBDriveNotFound, trimmed, err))
+		return a.GetStatus(), fmt.Errorf("%s: %w", msgs.DBDriveNotFound, err)
 	}
 	database.SetLibraryPath(path)
 	a.log(fmt.Sprintf("%s: %s", msgs.DBLibraryPathLabel, path))
-	go a.detectStatus()
-	return path
+	a.detectStatus()
+	return a.GetStatus(), nil
 }
 
-func (a *App) SetLanguage(lang string) string {
-	if err := storage.UpdateSettings(func(s *storage.Settings) { s.Language = lang }); err != nil {
-		return err.Error()
+func (a *App) SetLanguage(lang string) error {
+	parsed, err := validateLanguage(lang)
+	if err != nil {
+		return err
 	}
-	a.lang = i18n.Lang(lang)
-	go a.detectStatus()
-	return ""
+	if err := storage.UpdateSettings(func(s *storage.Settings) { s.Language = string(parsed) }); err != nil {
+		return err
+	}
+	a.stateMu.Lock()
+	a.lang = parsed
+	a.stateMu.Unlock()
+	a.detectStatus()
+	return nil
 }
 
-// ---- ID3 Editor ----
+// ---- Settings & Compatibility ----
+
 func (a *App) GetSettings() (storage.Settings, error) {
 	s, err := storage.ReadSettings()
 	if s.Language == "" {
-		s.Language = string(a.lang)
+		s.Language = string(a.getLang())
 	}
 	return s, err
 }
@@ -885,28 +1218,50 @@ func (a *App) ClearCompatibilityRecords(key string) error {
 
 func (a *App) SaveSettings(settings storage.Settings) error {
 	if settings.Theme != "orange" && settings.Theme != "dark" && settings.Theme != "light" {
-		return fmt.Errorf("Unknown UI theme: %s", settings.Theme)
+		return fmt.Errorf("unknown UI theme: %s", settings.Theme)
 	}
-	switch settings.Language {
-	case "zh", "en", "ja", "ko":
-	default:
-		return fmt.Errorf("Unknown language: %s", settings.Language)
+	parsedLang, err := validateLanguage(settings.Language)
+	if err != nil {
+		return err
 	}
-	return storage.UpdateSettings(func(s *storage.Settings) {
-		s.Language = settings.Language
+	if err := storage.UpdateSettings(func(s *storage.Settings) {
+		s.Language = string(parsedLang)
 		s.Theme = settings.Theme
 		s.SquareCorners = settings.SquareCorners
 		s.AlwaysOnTop = settings.AlwaysOnTop
 		s.ExperimentalEnabled = settings.ExperimentalEnabled
-	})
+	}); err != nil {
+		return err
+	}
+	a.stateMu.Lock()
+	a.lang = parsedLang
+	a.stateMu.Unlock()
+	return nil
 }
 
-// ID3PickFile opens a native file dialog for the user to select an audio file.
+// ---- ID3 Editor ----
+
+// audioFileDialogPattern builds the Wails file dialog filter pattern from
+// id3.SupportedExtensions() so picker filters always match supported formats.
+func audioFileDialogPattern() string {
+	exts := id3.SupportedExtensions()
+	patterns := make([]string, len(exts))
+	for i, ext := range exts {
+		patterns[i] = "*" + ext
+	}
+	return strings.Join(patterns, ";")
+}
+
+// ID3PickFile opens a native file dialog for the user to select a supported audio file.
 func (a *App) ID3PickFile() string {
-	path, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+	ctx := a.getContext()
+	if ctx == nil {
+		return ""
+	}
+	path, err := wailsRuntime.OpenFileDialog(ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Select Audio File",
 		Filters: []wailsRuntime.FileFilter{
-			{DisplayName: "Audio Files", Pattern: "*.mp3;*.flac;*.wav;*.aiff;*.aif"},
+			{DisplayName: "Audio Files", Pattern: audioFileDialogPattern()},
 		},
 	})
 	if err != nil || path == "" {
@@ -915,39 +1270,13 @@ func (a *App) ID3PickFile() string {
 	return path
 }
 
-// ID3ReadTag reads ID3 tags from the given file.
-func (a *App) ID3ReadTag(filePath string) id3.TagInfo {
-	info, err := id3.ReadTag(filePath)
-	if err != nil {
-		a.log(fmt.Sprintf("ID3 read error: %v", err))
-		return id3.TagInfo{}
-	}
-	return info
-}
-
-// ID3WriteTag writes the given metadata to the file.
-func (a *App) ID3WriteTag(filePath, title, artist, album, year, genre string) string {
-	if err := id3.WriteTag(filePath, title, artist, album, year, genre); err != nil {
-		a.log(fmt.Sprintf("ID3 write error: %v", err))
-		return err.Error()
-	}
-	a.log(fmt.Sprintf("ID3 tags saved: %s", filepath.Base(filePath)))
-	return "ok"
-}
-
-// ID3GetCover returns the cover art as a base64 data URI.
-func (a *App) ID3GetCover(filePath string) string {
-	data, err := id3.GetCoverBase64(filePath)
-	if err != nil {
-		a.log(fmt.Sprintf("ID3 cover read error: %v", err))
+// ID3PickImage opens a native file dialog for the user to select a cover image.
+func (a *App) ID3PickImage() string {
+	ctx := a.getContext()
+	if ctx == nil {
 		return ""
 	}
-	return data
-}
-
-// ID3SetCover opens a file dialog for the user to pick an image, then embeds it.
-func (a *App) ID3SetCover(filePath string) string {
-	imgPath, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+	imgPath, err := wailsRuntime.OpenFileDialog(ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Select Cover Image",
 		Filters: []wailsRuntime.FileFilter{
 			{DisplayName: "Images", Pattern: "*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp"},
@@ -956,96 +1285,211 @@ func (a *App) ID3SetCover(filePath string) string {
 	if err != nil || imgPath == "" {
 		return ""
 	}
-	if err := id3.SetCover(filePath, imgPath); err != nil {
-		a.log(fmt.Sprintf("ID3 set cover error: %v", err))
-		return err.Error()
-	}
-	a.log(fmt.Sprintf("Cover set: %s", filepath.Base(filePath)))
-	return "ok"
+	return imgPath
 }
 
-// ID3ClearCover removes the cover art.
-func (a *App) ID3ClearCover(filePath string) string {
+// ID3ReadTag reads audio tags from the given file.
+func (a *App) ID3ReadTag(filePath string) (id3.TagInfo, error) {
+	info, err := id3.ReadTag(filePath)
+	if err != nil {
+		a.log(fmt.Sprintf("ID3 read error: %v", err))
+		return id3.TagInfo{}, err
+	}
+	return info, nil
+}
+
+// ID3WriteTag writes the given metadata to the file.
+func (a *App) ID3WriteTag(filePath, title, artist, album, year, genre string) error {
+	if !a.audioOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
+	if err := id3.WriteTag(filePath, title, artist, album, year, genre); err != nil {
+		a.log(fmt.Sprintf("ID3 write error: %v", err))
+		return err
+	}
+	a.log(fmt.Sprintf("ID3 tags saved: %s", filepath.Base(filePath)))
+	return nil
+}
+
+// ID3GetCover returns the cover art as a base64 data URI, or "" if no cover exists.
+func (a *App) ID3GetCover(filePath string) (string, error) {
+	data, err := id3.GetCoverBase64(filePath)
+	if err != nil {
+		a.log(fmt.Sprintf("ID3 cover read error: %v", err))
+		return "", err
+	}
+	return data, nil
+}
+
+// ID3SetCover embeds imagePath into audioPath. When imagePath is empty, opens
+// a native image picker dialog first (returning ErrCancelled if dismissed).
+func (a *App) ID3SetCover(audioPath, imagePath string) error {
+	if !a.audioOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
+	if strings.TrimSpace(audioPath) == "" {
+		return errors.New("audio file path is empty")
+	}
+	imgPath := strings.TrimSpace(imagePath)
+	if imgPath == "" {
+		imgPath = a.ID3PickImage()
+		if imgPath == "" {
+			return ErrCancelled
+		}
+	}
+
+	if err := id3.SetCover(audioPath, imgPath); err != nil {
+		a.log(fmt.Sprintf("ID3 set cover error: %v", err))
+		return err
+	}
+	a.log(fmt.Sprintf("Cover set: %s", filepath.Base(audioPath)))
+	return nil
+}
+
+// ID3ClearCover removes embedded cover art from the file.
+func (a *App) ID3ClearCover(filePath string) error {
+	if !a.audioOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	if err := id3.ClearCover(filePath); err != nil {
 		a.log(fmt.Sprintf("ID3 clear cover error: %v", err))
-		return err.Error()
+		return err
 	}
 	a.log(fmt.Sprintf("Cover cleared: %s", filepath.Base(filePath)))
-	return "ok"
+	return nil
 }
 
-// ID3ClearAll removes all ID3 tags from the file.
-func (a *App) ID3ClearAll(filePath string) string {
+// ID3ClearAll removes all metadata tags and cover art from the file.
+func (a *App) ID3ClearAll(filePath string) error {
+	if !a.audioOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	if err := id3.ClearAllTags(filePath); err != nil {
 		a.log(fmt.Sprintf("ID3 clear all error: %v", err))
-		return err.Error()
+		return err
 	}
 	a.log(fmt.Sprintf("All tags cleared: %s", filepath.Base(filePath)))
-	return "ok"
+	return nil
 }
 
-func (a *App) ID3AntiPiracyV1(dir string) string {
+func (a *App) ID3HasAntiPiracyBackup(dir string) bool {
+	return id3.HasAntiPiracyBackup(dir)
+}
+
+func (a *App) ID3HasAntiPiracyBackupKey(backupKey string) bool {
+	return id3.HasAntiPiracyBackupKey(backupKey)
+}
+
+func (a *App) ID3HasAntiPiracyBackupPlaylist(playlistID int, targetLibrary string) bool {
+	resolved := a.resolveLibraryPath(targetLibrary)
+	if id3.HasAntiPiracyBackupKey(playlistBackupKey(playlistID, resolved)) {
+		return true
+	}
+	if resolved != "" {
+		return id3.HasAntiPiracyBackupKey(fmt.Sprintf("playlist_%d", playlistID))
+	}
+	return false
+}
+
+func (a *App) ID3AntiPiracyV1(dir string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	count, err := id3.AntiPiracyV1(dir)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy v1 error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy v1: cleared %d files", count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy v1: cleared %d file(s)", count))
+	return count, nil
 }
 
-func (a *App) ID3AntiPiracyV2(dir string) string {
+func (a *App) ID3AntiPiracyV2(dir string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	count, err := id3.AntiPiracyV2(dir)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy v2 error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy v2: shuffled %d files", count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy v2: shuffled %d file(s)", count))
+	return count, nil
 }
 
-func (a *App) ID3AntiPiracyRestore(dir string) string {
+func (a *App) ID3AntiPiracyRestore(dir string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	count, err := id3.AntiPiracyRestore(dir)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy restore error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy restore: restored %d files", count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy restore: restored %d file(s)", count))
+	return count, nil
 }
 
-// ID3AntiPiracyV1Paths clears tags for an explicit list of file paths.
-// backupKey identifies the backup (e.g. playlist title or "single").
-func (a *App) ID3AntiPiracyV1Paths(paths []string, backupKey string) string {
+// ID3AntiPiracyV1Paths clears basic tags for an explicit list of file paths.
+func (a *App) ID3AntiPiracyV1Paths(paths []string, backupKey string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	count, err := id3.AntiPiracyV1Files(paths, backupKey)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy v1 paths error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy v1: cleared %d files", count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy v1: cleared %d file(s)", count))
+	return count, nil
 }
 
-// ID3AntiPiracyV2Paths shuffles tags among an explicit list of file paths.
-func (a *App) ID3AntiPiracyV2Paths(paths []string, backupKey string) string {
+// ID3AntiPiracyV2Paths shuffles basic tags among an explicit list of file paths.
+func (a *App) ID3AntiPiracyV2Paths(paths []string, backupKey string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	count, err := id3.AntiPiracyV2Files(paths, backupKey)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy v2 paths error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy v2: shuffled %d files", count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy v2: shuffled %d file(s)", count))
+	return count, nil
 }
 
 // ID3AntiPiracyRestorePaths restores from the backup identified by backupKey.
-func (a *App) ID3AntiPiracyRestorePaths(backupKey string) string {
+func (a *App) ID3AntiPiracyRestorePaths(backupKey string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
 	count, err := id3.AntiPiracyRestoreFiles(backupKey)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy restore paths error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy restore: restored %d files", count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy restore: restored %d file(s)", count))
+	return count, nil
 }
 
 // playlistBackupKey scopes a playlist backup to one library so two libraries
@@ -1058,67 +1502,101 @@ func playlistBackupKey(playlistID int, targetLibrary string) string {
 	return fmt.Sprintf("playlist_%x_%d", sum[:6], playlistID)
 }
 
-// ID3AntiPiracyV1Playlist clears tags for all tracks in the given playlist.
-func (a *App) ID3AntiPiracyV1Playlist(playlistID int, targetLibrary string) string {
-	tracks, err := database.GetPlaylistTrackPaths(playlistID, targetLibrary)
-	if err != nil || len(tracks) == 0 {
-		a.log(fmt.Sprintf("Anti-piracy playlist fetch error: %v", err))
-		return ""
+// ID3AntiPiracyV1Playlist clears basic tags for all tracks in the given playlist.
+func (a *App) ID3AntiPiracyV1Playlist(playlistID int, targetLibrary string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
 	}
+	defer a.audioOpMu.Unlock()
+
+	resolved := a.resolveLibraryPath(targetLibrary)
+	tracks, err := database.GetPlaylistTrackPaths(playlistID, a.dbTargetArgs(resolved)...)
+	if err != nil {
+		a.log(fmt.Sprintf("Anti-piracy playlist fetch error: %v", err))
+		return 0, err
+	}
+	if len(tracks) == 0 {
+		err := fmt.Errorf("playlist %d contains no tracks", playlistID)
+		a.log(fmt.Sprintf("Anti-piracy playlist error: %v", err))
+		return 0, err
+	}
+
 	paths := make([]string, len(tracks))
 	for i, t := range tracks {
 		paths[i] = t.Path
 	}
-	key := playlistBackupKey(playlistID, targetLibrary)
+	key := playlistBackupKey(playlistID, resolved)
 	count, err := id3.AntiPiracyV1Files(paths, key)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy v1 playlist error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy v1 playlist %d: cleared %d files", playlistID, count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy v1 playlist %d: cleared %d file(s)", playlistID, count))
+	return count, nil
 }
 
-// ID3AntiPiracyV2Playlist shuffles tags among all tracks in the given playlist.
-func (a *App) ID3AntiPiracyV2Playlist(playlistID int, targetLibrary string) string {
-	tracks, err := database.GetPlaylistTrackPaths(playlistID, targetLibrary)
-	if err != nil || len(tracks) == 0 {
-		a.log(fmt.Sprintf("Anti-piracy playlist fetch error: %v", err))
-		return ""
+// ID3AntiPiracyV2Playlist shuffles basic tags among all tracks in the given playlist.
+func (a *App) ID3AntiPiracyV2Playlist(playlistID int, targetLibrary string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
 	}
+	defer a.audioOpMu.Unlock()
+
+	resolved := a.resolveLibraryPath(targetLibrary)
+	tracks, err := database.GetPlaylistTrackPaths(playlistID, a.dbTargetArgs(resolved)...)
+	if err != nil {
+		a.log(fmt.Sprintf("Anti-piracy playlist fetch error: %v", err))
+		return 0, err
+	}
+	if len(tracks) == 0 {
+		err := fmt.Errorf("playlist %d contains no tracks", playlistID)
+		a.log(fmt.Sprintf("Anti-piracy playlist error: %v", err))
+		return 0, err
+	}
+
 	paths := make([]string, len(tracks))
 	for i, t := range tracks {
 		paths[i] = t.Path
 	}
-	key := playlistBackupKey(playlistID, targetLibrary)
+	key := playlistBackupKey(playlistID, resolved)
 	count, err := id3.AntiPiracyV2Files(paths, key)
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy v2 playlist error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy v2 playlist %d: shuffled %d files", playlistID, count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy v2 playlist %d: shuffled %d file(s)", playlistID, count))
+	return count, nil
 }
 
-// ID3AntiPiracyRestorePlaylist restores from the playlist backup.
-func (a *App) ID3AntiPiracyRestorePlaylist(playlistID int, targetLibrary string) string {
-	key := playlistBackupKey(playlistID, targetLibrary)
+// ID3AntiPiracyRestorePlaylist restores basic tags from the playlist backup.
+func (a *App) ID3AntiPiracyRestorePlaylist(playlistID int, targetLibrary string) (int, error) {
+	if !a.audioOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.audioOpMu.Unlock()
+
+	resolved := a.resolveLibraryPath(targetLibrary)
+	key := playlistBackupKey(playlistID, resolved)
 	count, err := id3.AntiPiracyRestoreFiles(key)
-	if err != nil && targetLibrary != "" {
-		// Backups written before the library became part of the key.
+	if errors.Is(err, id3.ErrNoBackup) && resolved != "" {
+		// Fallback only when the scoped backup does not exist (legacy pre-scoped backup).
 		legacy := fmt.Sprintf("playlist_%d", playlistID)
 		count, err = id3.AntiPiracyRestoreFiles(legacy)
 	}
 	if err != nil {
 		a.log(fmt.Sprintf("Anti-piracy restore playlist error: %v", err))
-		return ""
+		return count, err
 	}
-	a.log(fmt.Sprintf("Anti-piracy restore playlist %d: restored %d files", playlistID, count))
-	return "ok"
+	a.log(fmt.Sprintf("Anti-piracy restore playlist %d: restored %d file(s)", playlistID, count))
+	return count, nil
 }
 
 func (a *App) ID3PickDir() string {
-	dir, err := wailsRuntime.OpenDirectoryDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+	ctx := a.getContext()
+	if ctx == nil {
+		return ""
+	}
+	dir, err := wailsRuntime.OpenDirectoryDialog(ctx, wailsRuntime.OpenDialogOptions{
 		Title: "Select Music Directory",
 	})
 	if err != nil || dir == "" {
@@ -1135,31 +1613,48 @@ func (a *App) USBUnlockAvailable() string {
 	return unlock.FindRemovableDriveWithLibrary()
 }
 
-// USBUnlockScan scans for processes blocking the given drive (excluding Engine DJ apps).
-func (a *App) USBUnlockScan(drive string) []unlock.HandleInfo {
+// USBUnlockScan scans for processes blocking the given removable drive
+// (excluding Engine DJ apps and critical Windows system processes).
+func (a *App) USBUnlockScan(driveLetter string) ([]unlock.HandleInfo, error) {
+	drive, err := unlock.ValidateDriveLetter(driveLetter)
+	if err != nil {
+		a.log(fmt.Sprintf("USB unlock scan error: %v", err))
+		return nil, err
+	}
 	procs, err := unlock.FindBlockingProcesses(drive)
 	if err != nil {
 		a.log(fmt.Sprintf("USB unlock scan error: %v", err))
-		return []unlock.HandleInfo{}
+		return nil, err
 	}
 	if len(procs) == 0 {
 		a.log("No blocking processes found")
-		return []unlock.HandleInfo{}
+		return []unlock.HandleInfo{}, nil
 	}
-	a.log(fmt.Sprintf("Found %d blocking process(es)", len(procs)))
-	return procs
+	a.log(fmt.Sprintf("Found %d blocking process(es) on %s", len(procs), drive))
+	return procs, nil
 }
 
-// USBUnlockKill terminates blocking processes on the given drive.
-func (a *App) USBUnlockKill(drive string) string {
+// USBUnlockKill terminates blocking processes on the given removable drive
+// and returns the number of terminated processes.
+func (a *App) USBUnlockKill(driveLetter string) (int, error) {
+	if !a.usbOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.usbOpMu.Unlock()
+
+	drive, err := unlock.ValidateDriveLetter(driveLetter)
+	if err != nil {
+		a.log(fmt.Sprintf("USB unlock error: %v", err))
+		return 0, err
+	}
 	procs, err := unlock.FindBlockingProcesses(drive)
 	if err != nil {
 		a.log(fmt.Sprintf("USB unlock error: %v", err))
-		return err.Error()
+		return 0, err
 	}
 	if len(procs) == 0 {
 		a.log("No blocking processes to kill")
-		return "ok"
+		return 0, nil
 	}
 
 	pids := make([]uint32, len(procs))
@@ -1167,12 +1662,19 @@ func (a *App) USBUnlockKill(drive string) string {
 		pids[i] = p.PID
 	}
 
-	killed, errs := unlock.KillProcesses(pids)
-	a.log(fmt.Sprintf("Killed %d process(es)", killed))
-	for _, e := range errs {
-		a.log(fmt.Sprintf("  %s", e))
+	killed, killErrs, err := unlock.KillProcessesOnDrive(drive, pids)
+	if err != nil {
+		a.log(fmt.Sprintf("USB unlock error: %v", err))
+		return killed, err
 	}
-	return "ok"
+	a.log(fmt.Sprintf("Killed %d process(es) on %s", killed, drive))
+	for _, e := range killErrs {
+		a.log("  " + e)
+	}
+	if len(killErrs) > 0 {
+		return killed, fmt.Errorf("terminated %d process(es) with %d error(s): %s", killed, len(killErrs), strings.Join(killErrs, "; "))
+	}
+	return killed, nil
 }
 
 // ---- MIDI 2.0 Toggle ----
@@ -1192,34 +1694,41 @@ func (a *App) MIDI2Status() string {
 
 // MIDI2Disable sets all MIDI 2.0 service registry entries to disabled (Start=4).
 // Does NOT touch the classic MIDI 1.0 service.
-func (a *App) MIDI2Disable() string {
+func (a *App) MIDI2Disable() error {
 	count, err := midi.DisableMIDI2()
 	if err != nil {
 		a.log(fmt.Sprintf("MIDI 2.0 disable error: %v", err))
-		return err.Error()
+		return err
 	}
 	a.log(fmt.Sprintf("MIDI 2.0 disabled (%d services)", count))
-	return "ok"
+	return nil
 }
 
-// MIDI2Enable restores all MIDI 2.0 service registry entries to demand-start (Start=3).
-func (a *App) MIDI2Enable() string {
+// MIDI2Enable restores all MIDI 2.0 service registry entries to their saved Start values.
+func (a *App) MIDI2Enable() error {
 	count, err := midi.EnableMIDI2()
 	if err != nil {
 		a.log(fmt.Sprintf("MIDI 2.0 enable error: %v", err))
-		return err.Error()
+		return err
 	}
 	a.log(fmt.Sprintf("MIDI 2.0 re-enabled (%d services)", count))
-	return "ok"
+	return nil
 }
 
-// CheckForUpdates checks for new releases (Forgejo priority, GitHub fallback)
+// CheckForUpdates checks for new releases (Forgejo priority, GitHub fallback).
 func (a *App) CheckForUpdates(currentVersion string) map[string]interface{} {
 	release, hasUpdate, err := update.CheckUpdate(currentVersion)
 	if err != nil {
 		a.log(fmt.Sprintf("Update check failed: %v", err))
 		return map[string]interface{}{
 			"error": err.Error(),
+		}
+	}
+	if release == nil || !update.ValidateReleaseURL(release.HTMLURL) {
+		const msg = "untrusted or invalid release URL"
+		a.log("Update check rejected: " + msg)
+		return map[string]interface{}{
+			"error": msg,
 		}
 	}
 
@@ -1233,7 +1742,7 @@ func (a *App) CheckForUpdates(currentVersion string) map[string]interface{} {
 }
 
 func (a *App) GetMessages() i18n.Messages {
-	return i18n.Get(a.lang)
+	return a.getMessages()
 }
 
 func (a *App) GetAvailableLanguages() []map[string]string {
@@ -1249,44 +1758,65 @@ func (a *App) GetAvailableLanguages() []map[string]string {
 }
 
 func (a *App) GetEngineCacheStatus() uifix.State {
-	directory, _ := registry.FindEngineDJInstallPath()
+	directory := a.getInstallPath()
+	if directory == "" {
+		directory, _ = registry.FindEngineDJInstallPath()
+	}
 	return a.cache.Status(directory)
 }
 
-func (a *App) InstallEngineCache() string {
-	directory, err := registry.FindEngineDJInstallPath()
+func (a *App) InstallEngineCache() error {
+	if !a.installOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.installOpMu.Unlock()
+
+	directory := a.getInstallPath()
+	var err error
+	if directory == "" {
+		directory, err = registry.FindEngineDJInstallPath()
+	}
 	if err == nil {
 		err = a.cache.Install(directory)
 	}
 	if err != nil {
 		a.log(err.Error())
-		return err.Error()
+		return err
 	}
 	a.log("Engine DJ cache installed: version.dll")
-	return ""
+	return nil
 }
 
-func (a *App) UninstallEngineCache() string {
-	directory, err := registry.FindEngineDJInstallPath()
+func (a *App) UninstallEngineCache() error {
+	if !a.installOpMu.TryLock() {
+		return a.busyError()
+	}
+	defer a.installOpMu.Unlock()
+
+	directory := a.getInstallPath()
+	var err error
+	if directory == "" {
+		directory, err = registry.FindEngineDJInstallPath()
+	}
 	if err == nil {
 		err = a.cache.Uninstall(directory)
 	}
 	if err != nil {
 		a.log(err.Error())
-		return err.Error()
+		return err
 	}
 	a.log("Engine DJ cache uninstalled")
-	return ""
+	return nil
 }
 
 // LogExperimentalEnabled records activation in setting.json.
-func (a *App) LogExperimentalEnabled() string {
+func (a *App) LogExperimentalEnabled() error {
 	if err := experimental.LogEnabled(); err != nil {
 		a.log(fmt.Sprintf("experimental log error: %v", err))
-		return err.Error()
+		return err
 	}
-	a.log("实验性功能已开启（记录已写入 setting.json）")
-	return "ok"
+	a.log("Experimental features enabled (recorded in setting.json)")
+	return nil
 }
 
 // ---- Cover Art Compression ----
@@ -1296,46 +1826,58 @@ func (a *App) LogExperimentalEnabled() string {
 // re-encoded as JPEG at progressively lower quality until they fit.
 // Returns a JSON-serialisable summary of the operation.
 func (a *App) CompressCovers(playlistID int, maxKB int, targetLibrary string) map[string]interface{} {
+	if !a.audioOpMu.TryLock() {
+		return map[string]interface{}{"error": a.busyError().Error()}
+	}
+	defer a.audioOpMu.Unlock()
+
 	const defaultMaxKB = 1024
 	if maxKB <= 0 {
 		maxKB = defaultMaxKB
 	}
 	maxBytes := int64(maxKB) * 1024
 
-	// Fetch track paths
+	dbArgs := a.dbTargetArgs(targetLibrary)
 	var tracks []database.TrackPath
 	var err error
 	if playlistID < 0 {
-		a.log(fmt.Sprintf("封面压缩：加载全库曲目..."))
-		tracks, err = database.GetAllTrackPaths(targetLibrary)
+		a.log("Cover compression: loading entire library tracks...")
+		tracks, err = database.GetAllTrackPaths(dbArgs...)
 	} else {
-		a.log(fmt.Sprintf("封面压缩：加载播放列表 %d 的曲目...", playlistID))
-		tracks, err = database.GetPlaylistTrackPaths(playlistID, targetLibrary)
+		a.log(fmt.Sprintf("Cover compression: loading tracks for playlist %d...", playlistID))
+		tracks, err = database.GetPlaylistTrackPaths(playlistID, dbArgs...)
 	}
 	if err != nil {
 		a.log(fmt.Sprintf("CompressCovers fetch error: %v", err))
 		return map[string]interface{}{"error": err.Error()}
 	}
 
+	ctx := a.getContext()
 	total := len(tracks)
 	compressed := 0
 	skipped := 0
 	failed := 0
+	cancelled := false
 	var savedBytes int64
-	var errors []string
+	errList := []string{}
 
-	a.log(fmt.Sprintf("封面压缩：共 %d 首曲目，目标 ≤%d KB", total, maxKB))
+	a.log(fmt.Sprintf("Cover compression: %d track(s), target <= %d KB", total, maxKB))
 	a.setProgress(0)
 
 	for i, t := range tracks {
-		if i%20 == 0 {
+		if ctx != nil && ctx.Err() != nil {
+			cancelled = true
+			a.log("Cover compression cancelled due to application shutdown")
+			break
+		}
+		if i%20 == 0 && total > 0 {
 			a.setProgress(float64(i) / float64(total))
 		}
 
 		res, err := id3.CompressCover(t.Path, maxBytes)
 		if err != nil {
 			failed++
-			errors = append(errors, fmt.Sprintf("%s: %v", filepath.Base(t.Path), err))
+			errList = append(errList, fmt.Sprintf("%s: %v", filepath.Base(t.Path), err))
 			continue
 		}
 		if res.Skipped {
@@ -1347,14 +1889,10 @@ func (a *App) CompressCovers(playlistID int, maxKB int, targetLibrary string) ma
 	}
 
 	a.setProgress(1.0)
-	a.log(fmt.Sprintf("封面压缩完成：压缩 %d，跳过 %d，失败 %d（节省 %s）",
+	a.log(fmt.Sprintf("Cover compression complete: compressed=%d skipped=%d failed=%d saved=%s",
 		compressed, skipped, failed, formatSavedBytes(savedBytes)))
 
-	errList := errors
-	if errList == nil {
-		errList = []string{}
-	}
-	return map[string]interface{}{
+	res := map[string]interface{}{
 		"total":      total,
 		"compressed": compressed,
 		"skipped":    skipped,
@@ -1362,6 +1900,10 @@ func (a *App) CompressCovers(playlistID int, maxKB int, targetLibrary string) ma
 		"savedBytes": savedBytes,
 		"errors":     errList,
 	}
+	if cancelled {
+		res["cancelled"] = true
+	}
+	return res
 }
 
 func formatSavedBytes(b int64) string {
@@ -1376,98 +1918,109 @@ func formatSavedBytes(b int64) string {
 
 // ---- Library Stats & Play History ----
 
-// GetLibraryStats returns aggregate statistics about the Engine Library.
-func (a *App) GetLibraryStats() *database.LibraryStats {
-	stats, err := database.GetLibraryStats()
+// GetLibraryStats returns aggregate statistics about the active Engine Library.
+func (a *App) GetLibraryStats() (*database.LibraryStats, error) {
+	stats, err := database.GetLibraryStats(a.dbTargetArgs()...)
 	if err != nil {
 		a.log(fmt.Sprintf("GetLibraryStats error: %v", err))
-		return nil
+		return nil, err
 	}
-	return stats
+	return stats, nil
 }
 
 // GetPlayStats returns play-history statistics (most played, recently played, never played).
-func (a *App) GetPlayStats() *database.PlayStats {
-	stats, err := database.GetPlayStats()
+func (a *App) GetPlayStats() (*database.PlayStats, error) {
+	stats, err := database.GetPlayStats(a.dbTargetArgs()...)
 	if err != nil {
 		a.log(fmt.Sprintf("GetPlayStats error: %v", err))
-		return nil
+		return nil, err
 	}
-	return stats
+	return stats, nil
 }
 
 // ---- Missing Track Scanner ----
 
 // ScanMissingTracks returns all tracks where the file is no longer available.
-func (a *App) ScanMissingTracks(targetLibrary string) []database.MissingTrack {
-	tracks, err := database.FindMissingTracks(targetLibrary)
+func (a *App) ScanMissingTracks(targetLibrary string) ([]database.MissingTrack, error) {
+	tracks, err := database.FindMissingTracks(a.dbTargetArgs(targetLibrary)...)
 	if err != nil {
 		a.log(fmt.Sprintf("ScanMissingTracks error: %v", err))
-		return []database.MissingTrack{}
+		return nil, err
 	}
-	a.log(fmt.Sprintf("缺失曲目扫描完成：找到 %d 首", len(tracks)))
-	return tracks
+	if tracks == nil {
+		tracks = []database.MissingTrack{}
+	}
+	a.log(fmt.Sprintf("Missing track scan complete: found %d track(s)", len(tracks)))
+	return tracks, nil
 }
 
-// RemoveMissingTracks deletes the given track IDs from the library (only if unavailable).
-func (a *App) RemoveMissingTracks(ids []int, targetLibrary string) string {
-	msgs := i18n.Get(a.lang)
+// RemoveMissingTracks deletes the given track IDs from the library (only if unavailable)
+// and returns the number of removed records.
+func (a *App) RemoveMissingTracks(ids []int, targetLibrary string) (int, error) {
+	if !a.dbOpMu.TryLock() {
+		return 0, a.busyError()
+	}
+	defer a.dbOpMu.Unlock()
 
-	if a.InstallPath != "" {
-		running, _ := process.FindRunningExesInDir(a.InstallPath)
-		if len(running) > 0 {
-			a.log(msgs.KillingProcesses)
-			for _, p := range running {
-				_ = process.KillProcess(p.PID)
-			}
-			time.Sleep(2 * time.Second)
-		}
+	if err := a.ensureEngineDJStopped(true); err != nil {
+		return 0, err
 	}
 
-	n, err := database.RemoveMissingTracks(ids, targetLibrary)
+	n, err := database.RemoveMissingTracks(ids, a.dbTargetArgs(targetLibrary)...)
 	if err != nil {
 		a.log(fmt.Sprintf("RemoveMissingTracks error: %v", err))
-		return ""
+		return 0, err
 	}
-	a.log(fmt.Sprintf("已从数据库删除 %d 条缺失曲目记录", n))
-	return "ok"
+	a.log(fmt.Sprintf("Removed %d missing track record(s) from database", n))
+	return n, nil
 }
 
 // ---- BPM / Key Sync ----
 
 // GetSyncableTracks returns all analyzed tracks with BPM/Key data ready for write-back.
-func (a *App) GetSyncableTracks(targetLibrary string) []database.SyncableTrack {
-	tracks, err := database.GetSyncableTracks(targetLibrary)
+func (a *App) GetSyncableTracks(targetLibrary string) ([]database.SyncableTrack, error) {
+	tracks, err := database.GetSyncableTracks(a.dbTargetArgs(targetLibrary)...)
 	if err != nil {
 		a.log(fmt.Sprintf("GetSyncableTracks error: %v", err))
-		return []database.SyncableTrack{}
+		return nil, err
 	}
-	return tracks
+	if tracks == nil {
+		tracks = []database.SyncableTrack{}
+	}
+	return tracks, nil
 }
 
 // SyncBPMKeyToTags writes Engine DJ's BPM and musical key analysis back into
-// each track file's ID3/RIFF tags. Only available, analyzed tracks are processed.
+// each track file's tags across all supported audio containers.
 // Returns a JSON-serialisable summary of successes and failures.
 func (a *App) SyncBPMKeyToTags(targetLibrary string) map[string]interface{} {
-	if !a.syncTagsMu.TryLock() {
-		return map[string]interface{}{"error": "BPM/Key write-back is already running"}
+	if !a.audioOpMu.TryLock() {
+		return map[string]interface{}{"error": a.busyError().Error()}
 	}
-	defer a.syncTagsMu.Unlock()
-	a.log("正在获取分析数据...")
-	tracks, err := database.GetSyncableTracks(targetLibrary)
+	defer a.audioOpMu.Unlock()
+
+	a.log("Loading analyzed BPM/Key tracks...")
+	tracks, err := database.GetSyncableTracks(a.dbTargetArgs(targetLibrary)...)
 	if err != nil {
 		a.log(fmt.Sprintf("SyncBPMKeyToTags: fetch error: %v", err))
 		return map[string]interface{}{"error": err.Error()}
 	}
 
+	ctx := a.getContext()
 	total := len(tracks)
 	success := 0
 	failed := 0
-	var errors []string
+	cancelled := false
+	errList := []string{}
 
+	a.setProgress(0)
 	for i, t := range tracks {
-		// Emit progress every 10 tracks
-		if i%10 == 0 {
+		if ctx != nil && ctx.Err() != nil {
+			cancelled = true
+			a.log("BPM/Key write-back cancelled due to application shutdown")
+			break
+		}
+		if i%10 == 0 && total > 0 {
 			a.setProgress(float64(i) / float64(total))
 		}
 
@@ -1475,50 +2028,26 @@ func (a *App) SyncBPMKeyToTags(targetLibrary string) map[string]interface{} {
 		if t.BPM > 0 {
 			bpmStr = fmt.Sprintf("%.2f", t.BPM)
 		}
-		keyStr := t.KeyName // e.g. "Am", "C"
 
-		if err := id3.WriteBPMKey(t.Path, bpmStr, keyStr); err != nil {
+		if err := id3.WriteBPMKey(t.Path, bpmStr, t.ID3Key); err != nil {
 			failed++
-			errors = append(errors, fmt.Sprintf("%s: %v", filepath.Base(t.Path), err))
+			errList = append(errList, fmt.Sprintf("%s: %v", filepath.Base(t.Path), err))
 		} else {
 			success++
 		}
 	}
 
 	a.setProgress(1.0)
-	a.log(fmt.Sprintf("BPM/Key 写回完成：成功 %d，失败 %d（共 %d）", success, failed, total))
+	a.log(fmt.Sprintf("BPM/Key write-back complete: success=%d failed=%d total=%d", success, failed, total))
 
-	errList := errors
-	if errList == nil {
-		errList = []string{}
-	}
-	return map[string]interface{}{
+	res := map[string]interface{}{
 		"total":   total,
 		"success": success,
 		"failed":  failed,
 		"errors":  errList,
 	}
-}
-
-func checkIsAdmin() bool {
-	var sid *windows.SID
-	err := windows.AllocateAndInitializeSid(
-		&windows.SECURITY_NT_AUTHORITY,
-		2,
-		windows.SECURITY_BUILTIN_DOMAIN_RID,
-		windows.DOMAIN_ALIAS_RID_ADMINS,
-		0, 0, 0, 0, 0, 0,
-		&sid,
-	)
-	if err != nil {
-		return false
+	if cancelled {
+		res["cancelled"] = true
 	}
-	defer windows.FreeSid(sid)
-
-	token := windows.GetCurrentProcessToken()
-	member, err := token.IsMember(sid)
-	if err != nil {
-		return false
-	}
-	return member
+	return res
 }

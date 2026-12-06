@@ -4,7 +4,8 @@ import wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 // Confirmation requests stay inside the application instead of opening Windows dialogs.
 func (a *App) confirm(title, message string) bool {
-	if a.ctx == nil {
+	ctx := a.getContext()
+	if !canEmitEvents(ctx) {
 		return false
 	}
 	a.confirmationMu.Lock()
@@ -25,13 +26,13 @@ func (a *App) confirm(title, message string) bool {
 		delete(a.confirmations, id)
 		a.confirmationMu.Unlock()
 	}()
-	wailsRuntime.EventsEmit(a.ctx, "confirmation", map[string]interface{}{
+	wailsRuntime.EventsEmit(ctx, "confirmation", map[string]interface{}{
 		"id": id, "title": title, "message": message,
 	})
 	select {
 	case accepted := <-answer:
 		return accepted
-	case <-a.ctx.Done():
+	case <-ctx.Done():
 		return false
 	}
 }

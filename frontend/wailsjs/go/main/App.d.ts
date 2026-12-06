@@ -16,15 +16,15 @@ export function BackupDatabase(arg1:string):Promise<string>;
 
 export function CheckForUpdates(arg1:string):Promise<Record<string, any>>;
 
-export function CleanCache():Promise<string>;
+export function CleanCache():Promise<void>;
 
-export function CleanMSIOrphans(arg1:Array<string>):Promise<string>;
+export function CleanMSIOrphans(arg1:Array<string>):Promise<number>;
 
 export function ClearCompatibilityRecords(arg1:string):Promise<void>;
 
 export function CompressCovers(arg1:number,arg2:number,arg3:string):Promise<Record<string, any>>;
 
-export function FixUnicodeIssues():Promise<string>;
+export function FixUnicodeIssues():Promise<void>;
 
 export function GetAvailableLanguages():Promise<Array<Record<string, string>>>;
 
@@ -50,41 +50,49 @@ export function GetSyncableTracks(arg1:string):Promise<Array<database.SyncableTr
 
 export function HandleUTF8AlreadyEnabled():Promise<string>;
 
-export function ID3AntiPiracyRestore(arg1:string):Promise<string>;
+export function ID3AntiPiracyRestore(arg1:string):Promise<number>;
 
-export function ID3AntiPiracyRestorePaths(arg1:string):Promise<string>;
+export function ID3AntiPiracyRestorePaths(arg1:string):Promise<number>;
 
-export function ID3AntiPiracyRestorePlaylist(arg1:number,arg2:string):Promise<string>;
+export function ID3AntiPiracyRestorePlaylist(arg1:number,arg2:string):Promise<number>;
 
-export function ID3AntiPiracyV1(arg1:string):Promise<string>;
+export function ID3AntiPiracyV1(arg1:string):Promise<number>;
 
-export function ID3AntiPiracyV1Paths(arg1:Array<string>,arg2:string):Promise<string>;
+export function ID3AntiPiracyV1Paths(arg1:Array<string>,arg2:string):Promise<number>;
 
-export function ID3AntiPiracyV1Playlist(arg1:number,arg2:string):Promise<string>;
+export function ID3AntiPiracyV1Playlist(arg1:number,arg2:string):Promise<number>;
 
-export function ID3AntiPiracyV2(arg1:string):Promise<string>;
+export function ID3AntiPiracyV2(arg1:string):Promise<number>;
 
-export function ID3AntiPiracyV2Paths(arg1:Array<string>,arg2:string):Promise<string>;
+export function ID3AntiPiracyV2Paths(arg1:Array<string>,arg2:string):Promise<number>;
 
-export function ID3AntiPiracyV2Playlist(arg1:number,arg2:string):Promise<string>;
+export function ID3AntiPiracyV2Playlist(arg1:number,arg2:string):Promise<number>;
 
-export function ID3ClearAll(arg1:string):Promise<string>;
+export function ID3ClearAll(arg1:string):Promise<void>;
 
-export function ID3ClearCover(arg1:string):Promise<string>;
+export function ID3ClearCover(arg1:string):Promise<void>;
 
 export function ID3GetCover(arg1:string):Promise<string>;
+
+export function ID3HasAntiPiracyBackup(arg1:string):Promise<boolean>;
+
+export function ID3HasAntiPiracyBackupKey(arg1:string):Promise<boolean>;
+
+export function ID3HasAntiPiracyBackupPlaylist(arg1:number,arg2:string):Promise<boolean>;
 
 export function ID3PickDir():Promise<string>;
 
 export function ID3PickFile():Promise<string>;
 
+export function ID3PickImage():Promise<string>;
+
 export function ID3ReadTag(arg1:string):Promise<id3.TagInfo>;
 
-export function ID3SetCover(arg1:string):Promise<string>;
+export function ID3SetCover(arg1:string,arg2:string):Promise<void>;
 
-export function ID3WriteTag(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string,arg6:string):Promise<string>;
+export function ID3WriteTag(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string,arg6:string):Promise<void>;
 
-export function InstallEngineCache():Promise<string>;
+export function InstallEngineCache():Promise<void>;
 
 export function ListBackups():Promise<Array<database.BackupInfo>>;
 
@@ -92,39 +100,39 @@ export function ListDrives():Promise<Array<main.DriveInfo>>;
 
 export function ListPlaylists(arg1:string):Promise<Array<database.PlaylistInfo>>;
 
-export function LogExperimentalEnabled():Promise<string>;
+export function LogExperimentalEnabled():Promise<void>;
 
-export function MIDI2Disable():Promise<string>;
+export function MIDI2Disable():Promise<void>;
 
-export function MIDI2Enable():Promise<string>;
+export function MIDI2Enable():Promise<void>;
 
 export function MIDI2Status():Promise<string>;
 
-export function OpenDBDir():Promise<string>;
+export function OpenDBDir():Promise<void>;
 
-export function OpenInstallDir():Promise<string>;
+export function OpenInstallDir():Promise<void>;
 
-export function OpenLogsDir():Promise<string>;
+export function OpenLogsDir():Promise<void>;
 
-export function OpenRegionSettings():Promise<string>;
+export function OpenRegionSettings():Promise<void>;
 
 export function OpenRepository():Promise<void>;
 
-export function OpenStemsDir():Promise<string>;
+export function OpenStemsDir():Promise<void>;
 
-export function OptimizeDatabase():Promise<string>;
+export function OptimizeDatabase():Promise<void>;
 
 export function Refresh():Promise<main.StatusInfo>;
 
-export function RemoveMissingTracks(arg1:Array<number>,arg2:string):Promise<string>;
+export function RemoveMissingTracks(arg1:Array<number>,arg2:string):Promise<number>;
 
 export function RepairDatabase():Promise<string>;
 
 export function RespondToConfirmation(arg1:number,arg2:boolean):Promise<void>;
 
-export function RestoreDatabase(arg1:string):Promise<string>;
+export function RestoreDatabase(arg1:string):Promise<void>;
 
-export function RestoreUnicodeFix():Promise<string>;
+export function RestoreUnicodeFix():Promise<void>;
 
 export function SaveSettings(arg1:storage.Settings):Promise<void>;
 
@@ -132,18 +140,18 @@ export function ScanMSIOrphans():Promise<Array<msi.OrphanedMSI>>;
 
 export function ScanMissingTracks(arg1:string):Promise<Array<database.MissingTrack>>;
 
-export function SelectDrive(arg1:string):Promise<string>;
+export function SelectDrive(arg1:string):Promise<main.StatusInfo>;
 
-export function SetLanguage(arg1:string):Promise<string>;
+export function SetLanguage(arg1:string):Promise<void>;
 
 export function SyncBPMKeyToTags(arg1:string):Promise<Record<string, any>>;
 
 export function USBUnlockAvailable():Promise<string>;
 
-export function USBUnlockKill(arg1:string):Promise<string>;
+export function USBUnlockKill(arg1:string):Promise<number>;
 
 export function USBUnlockScan(arg1:string):Promise<Array<unlock.HandleInfo>>;
 
-export function UninstallEngineCache():Promise<string>;
+export function UninstallEngineCache():Promise<void>;
 
 export function WriteFrontendLog(arg1:string):Promise<void>;
