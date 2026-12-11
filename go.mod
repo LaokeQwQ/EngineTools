@@ -1,6 +1,6 @@
 module EngineTools
 
-go 1.27.5
+go 1.26.5
 
 require (
 	github.com/bogem/id3v2/v2 v2.1.4
